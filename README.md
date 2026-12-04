@@ -73,6 +73,8 @@ go run ./cmd/kos-notification-pack -out dist/kos-notification-1.0.0.tar.gz
 go build ./... && go vet ./... && go test ./...
 ```
 
+`make check` 执行构建、vet 与全部测试；`make acceptance` 单独以详细输出运行 `tests/` 下的验收用例；CI 在 `pull_request` 与 `main` 上依次执行 `make check`、`make acceptance`、`make pack`。
+
 `tests/acceptance/harness` 是按 `KOSD-C-17`/`C-28`/`C-29` 规则搭的 fixture，验证声明的贡献与启停、保留语义；它不是安装通道。`kosd` 只作为测试依赖，用来核对页面形状、框架版本范围，以及内核的包读取、声明解析与逐类装载。
 
 | 用例 | 判据 |
@@ -83,4 +85,5 @@ go build ./... && go vet ./... && go test ./...
 | `tests/acceptance/NOTIFY-TC-4` | 同一订阅的可用渠道有成功记录；不可达与未设置凭据的渠道各按有界重试后停在终态并保留原因；另一条订阅不受影响 |
 | `tests/acceptance/NOTIFY-TC-5` | 凭据只有一个写入入口、只回读是否已设置、非 Owner 写入被拒绝；空凭据撤销注册；渠道写入失败不留凭据；各可观察面不含凭据值 |
 | `tests/acceptance/NOTIFY-TC-6` | 同一条记录：Owner 与应用可见成员可读、不拥有来源的 Member 与 Guest 被拒绝并给出原因；来源应用删除成功而记录仍可读并标出来源已不存在；订阅删除后记录仍可读并标出；停用后无新增、重新启用恢复新增且已有记录不变；卸载后记录进遗留清单 |
+| `tests/acceptance/NOTIFY-TC-7` | 同一触发在可用与不可达渠道上各自停在成功与失败终态；失败渠道逐次尝试与最后原因可读；记录项及其单渠道详情只读；内核近期事件流不因投递新增事件、不含任何投递尝试；不可见来源的读取被拒绝 |
 | `tests/acceptance/KOSD-TC-155` | 打包一次、装载一次、卸载一次；贡献与声明一一对应；三个对象类均按声明保留、保留数据进遗留清单；内核 kind 集合与能力基线不变；内核包路径接受该产物并逐类装载无问题；摘要不匹配拒绝装载 |
