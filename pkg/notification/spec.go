@@ -61,11 +61,18 @@ func (s ChannelSpec) Validate() error {
 
 // Channel is a channel configuration as a read returns it: the non-sensitive
 // items and whether a credential is set, never its value (NOTIFY-C-5).
+//
+// UID and ConfigVersion are the native identity of a channel the delivery
+// backend reads itself. They are not part of the declared projection: a
+// credential request names them so the control plane can match the approved
+// configuration (NOTIFY-C-10).
 type Channel struct {
 	Name          string `json:"name"`
 	Kind          string `json:"kind"`
 	Endpoint      string `json:"endpoint"`
 	CredentialSet bool   `json:"credentialSet"`
+	UID           string `json:"-"`
+	ConfigVersion string `json:"-"`
 }
 
 // ProjectChannel reads a channel configuration (NOTIFY-C-5).

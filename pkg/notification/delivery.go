@@ -19,6 +19,41 @@ const DefaultMaxAttempts = 3
 // hour that ends at the read is not delivered.
 const EventWindow = time.Hour
 
+// CredentialGrant is one attempt's send authorization: the secret and the
+// moment it stops being usable (NOTIFY-C-11). Destination is the destination
+// the grant was issued for.
+type CredentialGrant struct {
+	// Secret is the credential value the sender uses for this attempt only.
+	Secret string
+	// Destination is the approved destination the grant was issued for.
+	Destination string
+	// ExpiresAt is when the grant stops being usable; the zero time means the
+	// source does not bound the grant.
+	ExpiresAt time.Time
+}
+
+// GrantSource is a SecretSource that also reports the grant's expiry and
+// approved destination, so the sender can refuse an expired grant before it
+// sends (NOTIFY-C-11).
+type GrantSource interface {
+	// Grant returns one attempt's send authorization. ok is false when no
+	// credential is registered.
+	Grant(ctx context.Context, channel Channel) (grant CredentialGrant, ok bool, err error)
+}
+
+// GrantSender sends one message under one credential grant instead of taking
+// the secret alone (NOTIFY-C-11).
+type GrantSender interface {
+	SendGrant(ctx context.Context, channel Channel, grant CredentialGrant, message Message) error
+}
+
+// ReasonError is a failure whose record reason is a stable code rather than
+// the whole error text (NOTIFY-C-12).
+type ReasonError interface {
+	error
+	Reason() string
+}
+
 // Controller delivers matched events and state changes to the subscribed
 // channels and records every attempt. It owns no state beside the records it
 // writes (NOTIFY-C-3): the record set is what a repeated round reads to decide
@@ -297,14 +332,17 @@ func deliveryProgress(trigger Trigger, records []Record) (attempt int, delivered
 // deliver makes one attempt and reports its result and failure reason. A
 // channel without a credential and an unreachable channel are recorded
 // failures, not silent drops (NOTIFY-C-4); the reason never carries the
-// credential (NOTIFY-C-5).
+// credential (NOTIFY-C-5). A failure that carries a stable code records the
+// code alone, as the credential delivery contract requires (NOTIFY-C-12).
 func (c *Controller) deliver(ctx context.Context, channel Channel, trigger Trigger) (result, reason string) {
 	if channel.Kind != ChannelKindWebhook {
 		return ResultFailed, fmt.Sprintf("渠道 %s 的类型 %s 没有发送实现", channel.Name, channel.Kind)
 	}
-	secret, isSet, err := c.Secrets.Secret(ctx, channel.Name)
+	grant, isSet, err := c.credential(ctx, channel)
 	if err != nil {
-		return ResultFailed, fmt.Sprintf("读取渠道 %s 的凭据失败：%v", channel.Name, err)
+		c.logger().Warn("notification credential failed",
+			"channel", channel.Name, "subscription", trigger.Subscription, "error", err)
+		return ResultFailed, failureReason(err)
 	}
 	if !isSet {
 		return ResultFailed, fmt.Sprintf("渠道 %s 未设置凭据", channel.Name)
@@ -317,12 +355,43 @@ func (c *Controller) deliver(ctx context.Context, channel Channel, trigger Trigg
 		Reason:       trigger.Reason,
 		At:           trigger.At.UTC(),
 	}
-	if err := c.Sender.Send(ctx, channel, secret, message); err != nil {
+	if sender, ok := c.Sender.(GrantSender); ok {
+		err = sender.SendGrant(ctx, channel, grant, message)
+	} else {
+		err = c.Sender.Send(ctx, channel, grant.Secret, message)
+	}
+	if err != nil {
 		c.logger().Warn("notification delivery failed",
 			"channel", channel.Name, "subscription", trigger.Subscription, "error", err)
-		return ResultFailed, err.Error()
+		return ResultFailed, failureReason(err)
 	}
 	return ResultDelivered, ""
+}
+
+// credential reads one attempt's send authorization. A source that also
+// reports the grant's expiry is used through it; the plain SecretSource keeps
+// the existing control-plane fixture behavior.
+func (c *Controller) credential(ctx context.Context, channel Channel) (CredentialGrant, bool, error) {
+	if source, ok := c.Secrets.(GrantSource); ok {
+		return source.Grant(ctx, channel)
+	}
+	secret, isSet, err := c.Secrets.Secret(ctx, channel.Name)
+	if err != nil {
+		return CredentialGrant{}, false, fmt.Errorf("读取渠道 %s 的凭据失败：%w", channel.Name, err)
+	}
+	return CredentialGrant{Secret: secret}, isSet, nil
+}
+
+// failureReason reads the stable record reason a failure carries; an error
+// without one keeps its readable text.
+func failureReason(err error) string {
+	var reasoner ReasonError
+	if errors.As(err, &reasoner) {
+		if code := strings.TrimSpace(reasoner.Reason()); code != "" {
+			return code
+		}
+	}
+	return err.Error()
 }
 
 // maxAttempts reads the round's attempt bound.

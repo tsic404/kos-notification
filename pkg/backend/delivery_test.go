@@ -1,0 +1,456 @@
+package backend
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tsic404/kos-notification/pkg/notification"
+)
+
+const deliverySecret = "one-attempt-credential-value"
+
+// deliveryFixture is the in-memory control plane the delivery tests read and
+// write.
+type deliveryFixture struct {
+	now           time.Time
+	subscriptions []notification.SubscriptionState
+	channels      map[string]notification.Channel
+	events        []notification.Event
+	states        map[notification.ObjectRef]notification.ObjectState
+	records       []notification.Record
+}
+
+// newDeliveryFixture returns one established subscription to a webhook.
+func newDeliveryFixture(now time.Time, endpoint string) *deliveryFixture {
+	source := notification.ObjectRef{Kind: notification.KindApplication, Namespace: "apps", Name: "shop"}
+	fixture := &deliveryFixture{
+		now: now,
+		channels: map[string]notification.Channel{
+			"hooks": {
+				Name: "hooks", Kind: notification.ChannelKindWebhook, Endpoint: endpoint,
+				UID: "channel-uid", ConfigVersion: "17",
+			},
+		},
+		events: []notification.Event{{
+			Name: "shop.1", Source: source, Reason: "Failed", LastSeen: now.Add(-time.Minute),
+		}},
+		states: map[notification.ObjectRef]notification.ObjectState{},
+	}
+	fixture.subscriptions = []notification.SubscriptionState{{
+		Name: "apps",
+		Spec: notification.SubscriptionSpec{
+			Source: source, Reasons: []string{"Failed"}, Channels: []string{"hooks"},
+		},
+		CreatedAt: now.Add(-time.Hour),
+	}}
+	return fixture
+}
+
+// Subscriptions lists the established subscriptions.
+func (f *deliveryFixture) Subscriptions(context.Context) ([]notification.SubscriptionState, error) {
+	return append([]notification.SubscriptionState(nil), f.subscriptions...), nil
+}
+
+// Channel reads one channel.
+func (f *deliveryFixture) Channel(_ context.Context, name string) (notification.Channel, bool, error) {
+	channel, found := f.channels[name]
+	return channel, found, nil
+}
+
+// RecentEvents reads the event window.
+func (f *deliveryFixture) RecentEvents(context.Context) ([]notification.Event, error) {
+	return append([]notification.Event(nil), f.events...), nil
+}
+
+// ObjectState reads one source's observed state.
+func (f *deliveryFixture) ObjectState(_ context.Context, ref notification.ObjectRef) (notification.ObjectState, bool, error) {
+	state, found := f.states[ref]
+	return state, found, nil
+}
+
+// Records lists one target's records.
+func (f *deliveryFixture) Records(_ context.Context, query notification.RecordQuery) ([]notification.Record, error) {
+	records := []notification.Record{}
+	for _, record := range f.records {
+		if record.Spec.Channel == query.Channel &&
+			record.Spec.Subscription == query.Subscription &&
+			record.Spec.Source == query.Source {
+			records = append(records, record)
+		}
+	}
+	return records, nil
+}
+
+// CreateRecord stores one attempt, refusing a repeated name.
+func (f *deliveryFixture) CreateRecord(_ context.Context, record notification.Record) error {
+	for _, stored := range f.records {
+		if stored.Name == record.Name {
+			return notification.ErrRecordExists
+		}
+	}
+	f.records = append(f.records, record)
+	return nil
+}
+
+// grantStub is one scripted credential source.
+type grantStub struct {
+	grant notification.CredentialGrant
+	err   error
+	calls int
+}
+
+// Grant returns the scripted grant.
+func (g *grantStub) Grant(context.Context, notification.Channel) (notification.CredentialGrant, bool, error) {
+	g.calls++
+	if g.err != nil {
+		return notification.CredentialGrant{}, false, g.err
+	}
+	return g.grant, true, nil
+}
+
+// Secret is never used by the controller when Grant is available.
+func (g *grantStub) Secret(context.Context, string) (string, bool, error) {
+	return "", false, errors.New("the grant source is read through Grant")
+}
+
+// newDeliveryController wires the product controller to the fixture.
+func newDeliveryController(f *deliveryFixture, grants notification.SecretSource, log *slog.Logger) *notification.Controller {
+	clock := func() time.Time { return f.now }
+	return &notification.Controller{
+		Subscriptions: f,
+		Channels:      f,
+		Events:        f,
+		States:        f,
+		Secrets:       grants,
+		Records:       f,
+		Sender:        WebhookSender{Now: clock},
+		Now:           clock,
+		Log:           log,
+	}
+}
+
+// TestDeliveryWritesSuccessRecord verifies one accepted send writes the
+// attempt's record with no reason (NOTIFY-C-3).
+func TestDeliveryWritesSuccessRecord(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	received := make(chan notification.Message, 1)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		message := notification.Message{}
+		if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+			t.Errorf("decode the message: %v", err)
+		}
+		received <- message
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhook.Close()
+
+	fixture := newDeliveryFixture(now, webhook.URL)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+	}}
+	var logs bytes.Buffer
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
+
+	report, err := controller.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("deliver the trigger: %v", err)
+	}
+	if report.Delivered != 1 || report.Attempts != 1 {
+		t.Fatalf("the round reports %+v, want one delivered attempt", report)
+	}
+	if len(fixture.records) != 1 {
+		t.Fatalf("the attempt wrote %d records, want 1", len(fixture.records))
+	}
+	record := fixture.records[0]
+	if record.Spec.Attempt != 1 || record.Spec.Result != notification.ResultDelivered || record.Spec.Reason != "" {
+		t.Fatalf("the record reads attempt %d result %q reason %q",
+			record.Spec.Attempt, record.Spec.Result, record.Spec.Reason)
+	}
+	message := <-received
+	if message.Subscription != "apps" || message.Channel != "hooks" || message.Reason != "Failed" {
+		t.Errorf("the channel received %+v", message)
+	}
+	assertNoCredential(t, fixture.records, logs.String())
+}
+
+// TestDeliveryRecordsCredentialFailureCodes verifies every credential failure
+// code becomes the record reason and the delivery retries to the bound
+// (NOTIFY-C-4, NOTIFY-C-12).
+func TestDeliveryRecordsCredentialFailureCodes(t *testing.T) {
+	codes := []string{
+		CodeCredentialUseForbidden,
+		CodeCredentialRequestInvalid,
+		CodeCredentialAttemptClosed,
+		CodeCredentialChannelNotDeliverable,
+		CodeCredentialTargetMismatch,
+		CodeChannelCredentialMissing,
+		CodeCredentialUseUnavailable,
+	}
+	for _, code := range codes {
+		t.Run(code, func(t *testing.T) {
+			now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+			hits := atomic.Int32{}
+			webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer webhook.Close()
+			fixture := newDeliveryFixture(now, webhook.URL)
+			grants := &grantStub{err: &CredentialError{
+				Code: code, StatusCode: http.StatusForbidden, cause: errors.New("detail"),
+			}}
+			var logs bytes.Buffer
+			controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
+
+			rounds := syncUntilSettled(t, controller, fixture)
+			if len(fixture.records) != notification.DefaultMaxAttempts {
+				t.Fatalf("the failed delivery wrote %d records, want the bound %d",
+					len(fixture.records), notification.DefaultMaxAttempts)
+			}
+			if rounds > notification.DefaultMaxAttempts+1 {
+				t.Errorf("the delivery took %d rounds to settle", rounds)
+			}
+			for _, record := range fixture.records {
+				if record.Spec.Result != notification.ResultFailed {
+					t.Errorf("attempt %d result is %q, want failed", record.Spec.Attempt, record.Spec.Result)
+				}
+				if record.Spec.Reason != code {
+					t.Errorf("attempt %d reason is %q, want the code %q", record.Spec.Attempt, record.Spec.Reason, code)
+				}
+			}
+			if hits.Load() != 0 {
+				t.Errorf("a failed credential request sent %d channel requests", hits.Load())
+			}
+			if grants.calls != notification.DefaultMaxAttempts {
+				t.Errorf("the delivery requested %d grants, want %d", grants.calls, notification.DefaultMaxAttempts)
+			}
+			settled := len(fixture.records)
+			for range 3 {
+				if _, err := controller.Sync(context.Background()); err != nil {
+					t.Fatalf("replay the settled round: %v", err)
+				}
+			}
+			if len(fixture.records) != settled {
+				t.Fatalf("the settled delivery retried %d more times", len(fixture.records)-settled)
+			}
+			assertNoCredential(t, fixture.records, logs.String())
+		})
+	}
+}
+
+// TestDeliveryRecordsResponseCode verifies a destination response becomes the
+// attempt's reason (NOTIFY-C-12).
+func TestDeliveryRecordsResponseCode(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer webhook.Close()
+
+	fixture := newDeliveryFixture(now, webhook.URL)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+	}}
+	var logs bytes.Buffer
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
+	syncUntilSettled(t, controller, fixture)
+	for _, record := range fixture.records {
+		if record.Spec.Result != notification.ResultFailed || record.Spec.Reason != "502" {
+			t.Errorf("attempt %d reads %q/%q, want failed/502",
+				record.Spec.Attempt, record.Spec.Result, record.Spec.Reason)
+		}
+	}
+	assertNoCredential(t, fixture.records, logs.String())
+}
+
+// TestDeliveryRecordsTransportFailure verifies an unreachable destination reads
+// credential_transport_failed (NOTIFY-C-12).
+func TestDeliveryRecordsTransportFailure(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	unreachable := closed.URL
+	closed.Close()
+
+	fixture := newDeliveryFixture(now, unreachable)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: unreachable, ExpiresAt: now.Add(time.Minute),
+	}}
+	controller := newDeliveryController(fixture, grants, nil)
+	syncUntilSettled(t, controller, fixture)
+	for _, record := range fixture.records {
+		if record.Spec.Reason != CodeCredentialTransportFailed {
+			t.Errorf("attempt %d reason is %q, want %q", record.Spec.Attempt, record.Spec.Reason, CodeCredentialTransportFailed)
+		}
+	}
+}
+
+// TestDeliveryRecordsExpiredGrant verifies a grant that expired before the send
+// is never used (NOTIFY-C-11, NOTIFY-C-12).
+func TestDeliveryRecordsExpiredGrant(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	hits := atomic.Int32{}
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhook.Close()
+
+	fixture := newDeliveryFixture(now, webhook.URL)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(-time.Second),
+	}}
+	controller := newDeliveryController(fixture, grants, nil)
+	syncUntilSettled(t, controller, fixture)
+	for _, record := range fixture.records {
+		if record.Spec.Reason != CodeCredentialAttemptExpired {
+			t.Errorf("attempt %d reason is %q, want %q", record.Spec.Attempt, record.Spec.Reason, CodeCredentialAttemptExpired)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("an expired grant sent %d channel requests", hits.Load())
+	}
+}
+
+// TestDeliveryRejectsRedirect verifies a redirect is recorded rather than
+// followed (NOTIFY-C-11).
+func TestDeliveryRejectsRedirect(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	followed := atomic.Int32{}
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		followed.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer destination.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+
+	fixture := newDeliveryFixture(now, redirect.URL)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: redirect.URL, ExpiresAt: now.Add(time.Minute),
+	}}
+	controller := newDeliveryController(fixture, grants, nil)
+	report, err := controller.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("deliver the trigger: %v", err)
+	}
+	if report.Failed != 1 {
+		t.Fatalf("the redirect reads %+v, want one failed attempt", report)
+	}
+	if reason := fixture.records[0].Spec.Reason; reason != "307" {
+		t.Fatalf("the redirect reason is %q, want the response code 307", reason)
+	}
+	if followed.Load() != 0 {
+		t.Fatalf("the sender followed the redirect to %d requests", followed.Load())
+	}
+}
+
+// TestDeliveryUsesFreshCredentialPerAttempt verifies the credential request is
+// made before each send, names the channel identity, and gets a fresh attempt
+// id per try (NOTIFY-C-10, NOTIFY-C-11).
+func TestDeliveryUsesFreshCredentialPerAttempt(t *testing.T) {
+	var mutex sync.Mutex
+	requests := []CredentialUseRequest{}
+	client, _ := credentialPlane(t, func(w http.ResponseWriter, r *http.Request) {
+		request := CredentialUseRequest{}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode the credential request: %v", err)
+		}
+		mutex.Lock()
+		requests = append(requests, request)
+		mutex.Unlock()
+		writeCredentialAnswer(t, w, request, deliverySecret)
+	})
+
+	now := time.Now().UTC().Add(-time.Minute)
+	var hits atomic.Int32
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhook.Close()
+
+	fixture := newDeliveryFixture(now, webhook.URL)
+	credentials, err := NewChannelCredentials(client)
+	if err != nil {
+		t.Fatalf("build the credential source: %v", err)
+	}
+	var logs bytes.Buffer
+	controller := newDeliveryController(fixture, credentials, slog.New(slog.NewTextHandler(&logs, nil)))
+	syncUntilSettled(t, controller, fixture)
+
+	if len(fixture.records) != 2 {
+		t.Fatalf("the delivery wrote %d records, want 2", len(fixture.records))
+	}
+	sort.Slice(fixture.records, func(left, right int) bool {
+		return fixture.records[left].Spec.Attempt < fixture.records[right].Spec.Attempt
+	})
+	if first := fixture.records[0]; first.Spec.Result != notification.ResultFailed || first.Spec.Reason != "503" {
+		t.Errorf("the first attempt reads %q/%q, want failed/503", first.Spec.Result, first.Spec.Reason)
+	}
+	if second := fixture.records[1]; second.Spec.Result != notification.ResultDelivered || second.Spec.Reason != "" {
+		t.Errorf("the second attempt reads %q/%q, want delivered", second.Spec.Result, second.Spec.Reason)
+	}
+
+	mutex.Lock()
+	defer mutex.Unlock()
+	if len(requests) != 2 {
+		t.Fatalf("the delivery requested %d grants, want one per attempt", len(requests))
+	}
+	if requests[0].AttemptID == requests[1].AttemptID {
+		t.Fatalf("both attempts used the same attempt id %q", requests[0].AttemptID)
+	}
+	for _, request := range requests {
+		if request.ChannelUID != "channel-uid" || request.ConfigVersion != "17" || request.Destination != webhook.URL {
+			t.Errorf("the credential request names %+v", request)
+		}
+	}
+	assertNoCredential(t, fixture.records, logs.String())
+}
+
+// assertNoCredential verifies no observable record or log line carries the
+// attempt's credential (NOTIFY-C-5).
+func assertNoCredential(t *testing.T, records []notification.Record, logs string) {
+	t.Helper()
+	encoded, err := json.Marshal(records)
+	if err != nil {
+		t.Fatalf("encode the records: %v", err)
+	}
+	if strings.Contains(string(encoded), deliverySecret) {
+		t.Errorf("a delivery record carries the credential: %s", encoded)
+	}
+	if strings.Contains(logs, deliverySecret) {
+		t.Errorf("the delivery log carries the credential: %s", logs)
+	}
+}
+
+// syncUntilSettled runs rounds until one adds no record.
+func syncUntilSettled(t *testing.T, controller *notification.Controller, fixture *deliveryFixture) int {
+	t.Helper()
+	for round := 0; round < notification.DefaultMaxAttempts*3; round++ {
+		before := len(fixture.records)
+		if _, err := controller.Sync(context.Background()); err != nil {
+			t.Fatalf("delivery round %d: %v", round+1, err)
+		}
+		if len(fixture.records) == before {
+			return round + 1
+		}
+	}
+	t.Fatalf("the delivery did not settle in %d rounds", notification.DefaultMaxAttempts*3)
+	return 0
+}
