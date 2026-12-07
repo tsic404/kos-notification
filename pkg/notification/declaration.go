@@ -173,6 +173,15 @@ func objectClasses() []extension.ObjectClassDeclaration {
 
 // controller declares the delivery controller: it serves the delivery record
 // class and writes only inside the extension's own group (KOSD-C-20).
+//
+// Two declaration fields are staged rather than dropped. runtime.image (a
+// digest-pinned backend image) needs the SDK's ControllerRuntime and the
+// kosd-side reader; both arrive with the p5/p6 slices, and the release build
+// stamps the published digest because no image exists at source time.
+// observes (the core Event stream plus the two extension classes) needs the
+// SDK's observes field and the kernel's core-Event sweep, which is a separate
+// kosd/SDK handoff; until then the kernel schedules only the classes it already
+// sweeps and rounds do not start from new events.
 func controller() extension.ControllerDeclaration {
 	return extension.ControllerDeclaration{
 		ID:      ControllerDelivery,
