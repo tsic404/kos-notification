@@ -176,3 +176,52 @@ func sortedKeys(record map[string]any) []string {
 	sort.Strings(keys)
 	return keys
 }
+
+// TestPackageDeclaresControllerObservationSet verifies NOTIFY-C-2's trigger
+// source: the delivery controller observes channel and subscription changes,
+// while it manages only the delivery record.
+func TestPackageDeclaresControllerObservationSet(t *testing.T) {
+	declared, err := Validated()
+	if err != nil {
+		t.Fatalf("validate the declaration: %v", err)
+	}
+	controller := declared.Contributions.Controllers[0]
+	want := []extension.GroupKind{
+		{Group: APIGroup, Kind: KindChannel},
+		{Group: APIGroup, Kind: KindSubscription},
+	}
+	if !slices.Equal(controller.Observes, want) {
+		t.Fatalf("the controller observes %+v, want %+v", controller.Observes, want)
+	}
+	if !slices.Equal(controller.Manages, []extension.GroupKind{{Group: APIGroup, Kind: KindDeliveryRecord}}) {
+		t.Fatalf("observing a class must not make it managed: %+v", controller.Manages)
+	}
+}
+
+// TestPackageDeclaresPinnedRuntimeImage verifies the release handoff: with the
+// packer's digest-pinned image the declaration carries it, and without it the
+// package declares no runtime rather than an unapproved one.
+func TestPackageDeclaresPinnedRuntimeImage(t *testing.T) {
+	const image = "registry.kos.tsic.top/system/kos-notification-controller@sha256:" +
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	previous := ControllerImage
+	t.Cleanup(func() { ControllerImage = previous })
+
+	ControllerImage = ""
+	declared, err := Validated()
+	if err != nil {
+		t.Fatalf("validate the package without a runtime image: %v", err)
+	}
+	if declared.Contributions.Controllers[0].Runtime != nil {
+		t.Fatalf("a package packed without an image declared %+v", declared.Contributions.Controllers[0].Runtime)
+	}
+
+	ControllerImage = image
+	declared, err = Validated()
+	if err != nil {
+		t.Fatalf("validate the package with a pinned image: %v", err)
+	}
+	if runtime := declared.Contributions.Controllers[0].Runtime; runtime == nil || runtime.Image != image {
+		t.Fatalf("the runtime declaration reads %+v, want %q", runtime, image)
+	}
+}

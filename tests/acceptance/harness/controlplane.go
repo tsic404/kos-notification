@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -169,11 +170,19 @@ func (c *ControlPlane) Channel(_ context.Context, name string) (notification.Cha
 	return channel, found, nil
 }
 
-// RecentEvents returns the run kernel's recent event stream.
-func (c *ControlPlane) RecentEvents(context.Context) ([]notification.Event, error) {
+// RecentEvents returns the run kernel's recent events for the namespaces the
+// round named, the way a per-namespace read authorization serves them
+// (KOSD-C-118).
+func (c *ControlPlane) RecentEvents(_ context.Context, namespaces []string) ([]notification.Event, error) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return append([]notification.Event(nil), c.events...), nil
+	events := []notification.Event{}
+	for _, event := range c.events {
+		if slices.Contains(namespaces, event.Source.Namespace) {
+			events = append(events, event)
+		}
+	}
+	return events, nil
 }
 
 // ObjectState reads one source object's observed state.

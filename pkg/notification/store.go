@@ -78,12 +78,15 @@ type ChannelReader interface {
 	Channel(ctx context.Context, name string) (Channel, bool, error)
 }
 
-// EventSource reads the run kernel's events. The kernel's own read is windowed
-// to the hour that ends at the read (KOSD-C-64); the controller applies the
-// window again so an adapter that returns more cannot cause a backfill
-// (NOTIFY-C-2).
+// EventSource reads the run kernel's events in the namespaces the round needs.
+// The event stream is a namespaced resource and the backend's read grant is per
+// approved namespace, never cluster-wide, so the caller names the namespaces it
+// must match instead of asking for one cluster-wide list (KOSD-C-118). The
+// kernel's own read is windowed to the hour that ends at the read (KOSD-C-64);
+// the controller applies the window again so an adapter that returns more
+// cannot cause a backfill (NOTIFY-C-2).
 type EventSource interface {
-	RecentEvents(ctx context.Context) ([]Event, error)
+	RecentEvents(ctx context.Context, namespaces []string) ([]Event, error)
 }
 
 // ObjectStateReader reads the observed state of one source object

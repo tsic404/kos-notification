@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,10 @@ type deliveryFixture struct {
 	events        []notification.Event
 	states        map[notification.ObjectRef]notification.ObjectState
 	records       []notification.Record
+	// eventNamespaces records the namespaces the last round asked the event
+	// source for, so a test can assert the read was scoped rather than
+	// cluster-wide (KOSD-C-118).
+	eventNamespaces []string
 }
 
 // newDeliveryFixture returns one established subscription to a webhook.
@@ -68,9 +73,16 @@ func (f *deliveryFixture) Channel(_ context.Context, name string) (notification.
 	return channel, found, nil
 }
 
-// RecentEvents reads the event window.
-func (f *deliveryFixture) RecentEvents(context.Context) ([]notification.Event, error) {
-	return append([]notification.Event(nil), f.events...), nil
+// RecentEvents reads the event window for the namespaces the round named.
+func (f *deliveryFixture) RecentEvents(_ context.Context, namespaces []string) ([]notification.Event, error) {
+	f.eventNamespaces = append([]string(nil), namespaces...)
+	events := []notification.Event{}
+	for _, event := range f.events {
+		if slices.Contains(namespaces, event.Source.Namespace) {
+			events = append(events, event)
+		}
+	}
+	return events, nil
 }
 
 // ObjectState reads one source's observed state.
@@ -453,4 +465,92 @@ func syncUntilSettled(t *testing.T, controller *notification.Controller, fixture
 	}
 	t.Fatalf("the delivery did not settle in %d rounds", notification.DefaultMaxAttempts*3)
 	return 0
+}
+
+// TestSync__reads_events_from_the_subscribed_namespaces_only pins the scoped
+// event read: a round asks the source for the namespaces its subscriptions name
+// and never for a cluster-wide list, so a cluster-scoped source contributes no
+// namespace instead of widening the read.
+func TestSync__reads_events_from_the_subscribed_namespaces_only(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhook.Close()
+
+	fixture := newDeliveryFixture(now, webhook.URL)
+	fixture.subscriptions = append(fixture.subscriptions,
+		notification.SubscriptionState{
+			Name: "team",
+			Spec: notification.SubscriptionSpec{
+				Source:   notification.ObjectRef{Kind: notification.KindApplication, Namespace: "team-a", Name: "blog"},
+				Channels: []string{"hooks"},
+			},
+			CreatedAt: now.Add(-time.Hour),
+		},
+		notification.SubscriptionState{
+			Name: "cluster",
+			Spec: notification.SubscriptionSpec{
+				Source:   notification.ObjectRef{Kind: "Provider", Name: "cloud"},
+				Channels: []string{"hooks"},
+			},
+			CreatedAt: now.Add(-time.Hour),
+		},
+	)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+	}}
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+
+	if _, err := controller.Sync(context.Background()); err != nil {
+		t.Fatalf("run the round: %v", err)
+	}
+	if want := []string{"apps", "team-a"}; !slices.Equal(fixture.eventNamespaces, want) {
+		t.Fatalf("the round read events in %v, want %v and never the whole cluster", fixture.eventNamespaces, want)
+	}
+}
+
+// TestSync__creates_a_record_when_the_source_names_its_group pins the whole
+// round: a subscription whose source carries its API group (even stored as the
+// apiVersion it was read from) matches the observed event, delivers once and
+// leaves the delivery record instead of stopping before the send (NOTIFY-C-2,
+// NOTIFY-C-3).
+func TestSync__creates_a_record_when_the_source_names_its_group(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhook.Close()
+
+	fixture := newDeliveryFixture(now, webhook.URL)
+	fixture.subscriptions[0].Spec.Source = notification.ObjectRef{
+		APIGroup:  notification.SourceGroup + "/v1beta1",
+		Kind:      notification.KindApplication,
+		Namespace: "apps", Name: "shop",
+	}
+	// The event carries the canonical form the adapter projects.
+	fixture.events[0].Source = notification.ObjectRef{
+		Kind: notification.KindApplication, Namespace: "apps", Name: "shop",
+	}
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+	}}
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+
+	report, err := controller.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("run the round: %v", err)
+	}
+	if len(report.Problems) != 0 {
+		t.Fatalf("the round reports %v, want none", report.Problems)
+	}
+	if report.Delivered != 1 {
+		t.Fatalf("the round delivers %d, want one", report.Delivered)
+	}
+	if len(fixture.records) != 1 {
+		t.Fatalf("the round wrote %d records, want one", len(fixture.records))
+	}
+	if result := fixture.records[0].Spec.Result; result != notification.ResultDelivered {
+		t.Fatalf("the record reads %q, want a delivered attempt", result)
+	}
 }

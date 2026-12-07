@@ -80,6 +80,25 @@ func ProjectChannel(name string, spec ChannelSpec, credentialSet bool) Channel {
 	return Channel{Name: name, Kind: spec.Kind, Endpoint: spec.Endpoint, CredentialSet: credentialSet}
 }
 
+// SourceGroup is the API group the kernel serves its own object classes in.
+const SourceGroup = "kos.tsic.top"
+
+// normalSource returns the canonical form of an object reference: its API group
+// reads as a group even when a writer stored an apiVersion, and an Application
+// is addressed by the core group the product uses, whichever spelling the
+// reference carried. Matching and state reads compare this form, so a
+// subscription and an event or record that name the same object are equal
+// regardless of how the writer spelled the group (NOTIFY-C-1, NOTIFY-C-2).
+func normalSource(ref ObjectRef) ObjectRef {
+	if slash := strings.Index(ref.APIGroup, "/"); slash >= 0 {
+		ref.APIGroup = ref.APIGroup[:slash]
+	}
+	if ref.Kind == KindApplication && ref.APIGroup == SourceGroup {
+		ref.APIGroup = ""
+	}
+	return ref
+}
+
 // ObjectRef names one source object (NOTIFY-C-2).
 type ObjectRef struct {
 	APIGroup  string `json:"apiGroup,omitempty"`

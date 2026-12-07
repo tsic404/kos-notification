@@ -93,20 +93,33 @@ func (d *DynamicReader) Channel(ctx context.Context, name string) (notification.
 	return channel, true, nil
 }
 
-// RecentEvents reads the run kernel's recent events (KOSD-C-64).
-func (d *DynamicReader) RecentEvents(ctx context.Context) ([]notification.Event, error) {
-	list, err := d.Client.Resource(EventResource).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("list events: %w", err)
-	}
-	events := make([]notification.Event, 0, len(list.Items))
-	for index := range list.Items {
-		event, ok, err := eventOf(&list.Items[index])
-		if err != nil {
-			return nil, err
+// RecentEvents reads the run kernel's recent events one namespace at a time
+// (KOSD-C-64). The backend's read grant is per approved namespace and carries
+// no cluster-wide list, so the adapter asks only for the namespaces the round
+// named and never falls back to listing the whole cluster (KOSD-C-118). A
+// namespace outside that grant is refused by the API; the refusal is skipped
+// here because the subscription's own state read reports the missing
+// authorization, and a single unapproved namespace must not stop the others.
+func (d *DynamicReader) RecentEvents(ctx context.Context, namespaces []string) ([]notification.Event, error) {
+	events := make([]notification.Event, 0)
+	seen := make(map[string]bool)
+	for _, namespace := range namespaces {
+		list, err := d.Client.Resource(EventResource).Namespace(namespace).List(ctx, metav1.ListOptions{})
+		if apierrors.IsForbidden(err) {
+			continue
 		}
-		if ok {
-			events = append(events, event)
+		if err != nil {
+			return nil, fmt.Errorf("list events in %s: %w", namespace, err)
+		}
+		for index := range list.Items {
+			event, ok, err := eventOf(&list.Items[index])
+			if err != nil {
+				return nil, err
+			}
+			if ok && !seen[event.Name] {
+				seen[event.Name] = true
+				events = append(events, event)
+			}
 		}
 	}
 	sort.Slice(events, func(left, right int) bool {
@@ -182,21 +195,39 @@ func (d *DynamicReader) CreateRecord(ctx context.Context, record notification.Re
 
 // sourceResource resolves the resource of one observed source object.
 func (d *DynamicReader) sourceResource(ref notification.ObjectRef) (schema.GroupVersionResource, error) {
+	// A source's group may be written as the group or as the apiVersion it was
+	// read from, so both forms must resolve to the same resource instead of
+	// failing on the versioned spelling (NOTIFY-C-1, NOTIFY-C-2).
+	group := sourceGroup(ref.APIGroup)
+	candidates := []schema.GroupKind{{Group: group, Kind: ref.Kind}}
+	if ref.Kind == notification.KindApplication {
+		// The product names an Application by the core group; the kind is
+		// served in the KOS group, so an absent or kernel group resolves there.
+		candidates = append(candidates,
+			schema.GroupKind{Group: applicationGroup, Kind: ref.Kind},
+			schema.GroupKind{Group: "", Kind: ref.Kind})
+	}
 	if d.Mapper != nil {
-		mapping, err := d.Mapper.RESTMapping(schema.GroupKind{Group: ref.APIGroup, Kind: ref.Kind})
-		if err != nil && ref.APIGroup == "" && ref.Kind == notification.KindApplication {
-			// The product names an Application by the core group; the kind is
-			// stored in the KOS group.
-			mapping, err = d.Mapper.RESTMapping(schema.GroupKind{Group: applicationGroup, Kind: ref.Kind})
-		}
-		if err == nil {
-			return mapping.Resource, nil
+		for _, candidate := range candidates {
+			if mapping, err := d.Mapper.RESTMapping(candidate); err == nil {
+				return mapping.Resource, nil
+			}
 		}
 	}
-	if ref.APIGroup == "" && ref.Kind == notification.KindApplication {
+	if ref.Kind == notification.KindApplication && (group == "" || group == applicationGroup) {
 		return schema.GroupVersionResource{Group: applicationGroup, Version: "v1beta1", Resource: "applications"}, nil
 	}
 	return schema.GroupVersionResource{}, fmt.Errorf("notification backend: no resource for source %s", ref)
+}
+
+// sourceGroup reads the API group a declared source names: the field holds the
+// group, but a writer that stored the apiVersion it was read from still names
+// the same group, so the version suffix is not part of the lookup.
+func sourceGroup(value string) string {
+	if slash := strings.Index(value, "/"); slash >= 0 {
+		return value[:slash]
+	}
+	return value
 }
 
 // subscriptionState projects one stored subscription.
@@ -225,15 +256,25 @@ func channelOf(object *unstructured.Unstructured) (notification.Channel, error) 
 	}
 	channel := notification.ProjectChannel(object.GetName(), spec, false)
 	channel.UID = string(object.GetUID())
-	// The channel's resource version covers destination and configuration
-	// changes. A credential-only change does not touch the channel object, so
-	// NOTIFY-C-10's credential half lands with the control plane's credential
-	// entry (KOSD-C-112..C-114, EXEC-C): that entry bumps a credential revision
-	// and this projection must carry it. Until then a stale credential is
-	// rejected by the control plane's exact destination/match check, never
-	// silently used.
-	channel.ConfigVersion = object.GetResourceVersion()
+	// The resource version covers destination and configuration changes; the
+	// credential revision covers a credential-only change, which does not touch
+	// the channel specification (NOTIFY-C-10). No writer stamps that annotation
+	// yet: the control-plane channel credential write path must bump it
+	// (open handoff, owner: Vulcan; a channel-credential write API is a design
+	// decision), so until then a credential-only change is not observable in
+	// the config version.
+	channel.ConfigVersion = channelConfigVersion(object)
 	return channel, nil
+}
+
+// channelConfigVersion combines both halves NOTIFY-C-10 requires: the object's
+// resource version and the credential revision the control plane records.
+func channelConfigVersion(object *unstructured.Unstructured) string {
+	version := object.GetResourceVersion()
+	if revision := object.GetAnnotations()[notification.CredentialRevisionAnnotation]; revision != "" {
+		return version + ":" + revision
+	}
+	return version
 }
 
 // eventOf projects one core event. Events without an involved object or a

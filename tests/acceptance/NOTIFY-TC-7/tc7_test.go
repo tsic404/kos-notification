@@ -103,7 +103,7 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 
 	// The desktop notification center reads the run kernel's recent events; a
 	// delivery attempt must not enter that stream (NOTIFY-AC-7, DASH-C-79).
-	eventsBefore, err := controlPlane.RecentEvents(ctx)
+	eventsBefore, err := controlPlane.RecentEvents(ctx, []string{"apps"})
 	if err != nil {
 		t.Fatalf("read the recent events: %v", err)
 	}
@@ -319,7 +319,7 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 	// the delivery records: the rounds added no event, the stream still holds
 	// only the trigger's object event, and no attempt appears in it
 	// (NOTIFY-AC-7, DASH-C-79).
-	eventsAfter, err := controlPlane.RecentEvents(ctx)
+	eventsAfter, err := controlPlane.RecentEvents(ctx, []string{"apps"})
 	if err != nil {
 		t.Fatalf("read the recent events after the rounds: %v", err)
 	}
