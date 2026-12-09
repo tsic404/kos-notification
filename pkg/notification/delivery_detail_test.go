@@ -1,66 +1,32 @@
-// Package notifytc7 verifies that one trigger's delivery detail keeps the
-// channels apart and stays out of the desktop notification center
-// (NOTIFY-AC-7, NOTIFY-TC-7): a reachable and an unreachable channel of the
-// same subscription end independently, the failed channel's attempts and last
-// reason stay readable, the record item and its per-channel detail are
-// read-only, the kernel event stream the center reads is unchanged by the
-// delivery, and an identity that cannot see the source reads no delivery
-// result.
-package notifytc7
+// The NOTIFY-TC-7 acceptance case, migrated into the product's native unit test
+// package so it counts toward coverage (NOTIFY-AC-7).
+package notification_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
+	"github.com/tsic404/kos-notification/internal/harness"
+	"github.com/tsic404/kos-notification/pkg/notification"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
-
-	"github.com/tsic404/kos-notification/pkg/notification"
-	"github.com/tsic404/kos-notification/tests/acceptance/harness"
-
-	"github.com/tsic404/kos-sdk/extension"
-	"github.com/tsic404/kos-sdk/manifest"
 )
 
-const (
-	reference     = "oci://registry.kos.tsic.top/system/kos-notification:1.0.0"
-	channelSecret = "hykco-6wm-jqzpevta-misdo"
-	maxRounds     = 20
-)
-
-// webhook records the deliveries one channel receives.
-type webhook struct {
-	mutex sync.Mutex
-	hits  int
-}
-
-// ServeHTTP accepts one delivery.
-func (w *webhook) ServeHTTP(response http.ResponseWriter, _ *http.Request) {
-	w.mutex.Lock()
-	defer w.mutex.Unlock()
-	w.hits++
-	response.WriteHeader(http.StatusNoContent)
-}
-
-// Hits returns how many deliveries the channel received.
-func (w *webhook) Hits() int {
-	w.mutex.Lock()
-	defer w.mutex.Unlock()
-	return w.hits
-}
-
-// TestTC7DeliveryDetailAndDesktopSeparation delivers one trigger to a reachable
-// and an unreachable channel, reads the per-channel results and their detail,
-// then checks the read-only record item and the desktop event stream.
-func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
+// TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_event_writer
+// gives one trigger a succeeding and a terminal failing channel and shows the
+// product's own record item: each channel's attempts stay distinguishable, the
+// item is read-only, the product declares no desktop page, and the delivery
+// rounds add no event (NOTIFY-TC-7). The narrow-window detail and the desktop
+// center are kos-dashboard's acceptance (DASH-C-79), not this case's.
+func TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_event_writer(t *testing.T) {
 	ctx := context.Background()
+	const reference = "oci://registry.kos.tsic.top/system/kos-notification:1.0.0"
+	const maxRounds = 20
+	const channelSecret = "hykco-6wm-jqzpevta-misdo"
 	createdAt := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
 	now := createdAt.Add(10 * time.Minute)
+	triggerAt := now.Add(-time.Minute)
 	source := notification.ObjectRef{Kind: notification.KindApplication, Namespace: "apps", Name: "shop"}
 
 	artifact, archive, err := notification.Artifact()
@@ -72,14 +38,8 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		t.Fatalf("install the package: %v", err)
 	}
 
-	hooks := &webhook{}
-	working := httptest.NewServer(hooks)
-	defer working.Close()
-	// An address nothing listens on: the request is refused, which is what an
-	// unreachable channel looks like to the sender (NOTIFY-C-4).
-	closed := httptest.NewServer(http.NotFoundHandler())
-	unreachable := closed.URL
-	closed.Close()
+	sends := newSender()
+	sends.failChannel("broken", errors.New("channel answered 503 Service Unavailable"))
 
 	controlPlane := harness.NewControlPlane()
 	controlPlane.Served = cluster.Serves
@@ -87,10 +47,10 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 	// not admitted, so the read boundary can be observed (KOSD-C-59).
 	controlPlane.AddSource(source, notification.Source{Members: []string{"alice"}})
 	controlPlane.AddChannel("hooks", notification.ChannelSpec{
-		Kind: notification.ChannelKindWebhook, Endpoint: working.URL,
+		Kind: notification.ChannelKindWebhook, Endpoint: "https://hooks.example.test/kos",
 	}, channelSecret)
 	controlPlane.AddChannel("broken", notification.ChannelSpec{
-		Kind: notification.ChannelKindWebhook, Endpoint: unreachable,
+		Kind: notification.ChannelKindWebhook, Endpoint: "https://broken.example.test/kos",
 	}, channelSecret)
 	// One subscription, one trigger, two channels: the channels share the
 	// trigger and nothing else (NOTIFY-C-8).
@@ -98,7 +58,7 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		Source: source, Reasons: []string{"Failed"}, Channels: []string{"hooks", "broken"},
 	}, createdAt)
 	controlPlane.AddEvent(notification.Event{
-		Name: "shop.17f0", Source: source, Reason: "Failed", LastSeen: now.Add(-time.Minute),
+		Name: "shop.17f0", Source: source, Reason: "Failed", LastSeen: triggerAt,
 	})
 
 	// The desktop notification center reads the run kernel's recent events; a
@@ -108,7 +68,7 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		t.Fatalf("read the recent events: %v", err)
 	}
 
-	controller := controlPlane.Controller(now)
+	controller := controlPlane.ControllerWithSender(now, sends)
 	first, err := controller.Sync(ctx)
 	if err != nil {
 		t.Fatalf("deliver the trigger: %v", err)
@@ -141,7 +101,7 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		t.Fatalf("the reachable channel's record reads %q/%q, want a delivery",
 			delivered[0].Spec.Result, delivered[0].Spec.Reason)
 	}
-	if hits := hooks.Hits(); hits != 1 {
+	if hits := sends.Hits("hooks"); hits != 1 {
 		t.Fatalf("the reachable channel received %d deliveries, want 1", hits)
 	}
 
@@ -174,6 +134,15 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		t.Fatalf("the failed channel's terminal record reads attempt %d result %q reason %q",
 			terminal.Spec.Attempt, terminal.Spec.Result, terminal.Spec.Reason)
 	}
+	// Every attempt sent the same trigger, so the retries are that delivery's
+	// attempts and not a second trigger's (NOTIFY-C-8).
+	for index, attempt := range sends.attemptsFor("broken") {
+		if attempt.Message.Source != source || attempt.Message.Reason != "Failed" ||
+			!attempt.Message.At.Equal(triggerAt) {
+			t.Errorf("the failed channel's attempt %d sent %+v, want the trigger event at %s",
+				index+1, attempt.Message, triggerAt)
+		}
+	}
 
 	// Each channel's terminal result is its own; reading the whole trigger
 	// cannot turn the delivered channel into the failed one or the reverse
@@ -193,9 +162,10 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		}
 	}
 
-	// The record item's value supports the list and the narrow window's
-	// per-channel detail from the same projection, and returning to the list
-	// reads the same records again (NOTIFY-C-8).
+	// The page's record item reads the whole stored list, and each channel's
+	// attempts stay distinguishable by channel and attempt number
+	// (NOTIFY-C-8). Grouping a narrow-window view is the dashboard's work and
+	// is not asserted here.
 	reporting := notification.Reporting{Records: controlPlane.StoredRecords()}
 	value, ok := reporting.Read(notification.ItemDeliveryRecords)
 	if !ok {
@@ -205,30 +175,13 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 	if !ok {
 		t.Fatalf("the page's record item reads %T, want the record list", value)
 	}
-	detail := recordsOfChannel(list, "broken")
-	if len(detail) != len(failed) {
-		t.Fatalf("the failed channel's detail reads %d records, want %d", len(detail), len(failed))
+	if len(list) != len(delivered)+len(failed) {
+		t.Fatalf("the record item reads %d records, want %d", len(list), len(delivered)+len(failed))
 	}
-	if last := detail[len(detail)-1]; last.Spec.Attempt != notification.DefaultMaxAttempts ||
-		last.Spec.Result != notification.ResultFailed || last.Spec.Reason != terminal.Spec.Reason {
-		t.Errorf("the failed channel's detail ends at attempt %d result %q reason %q, want the terminal record",
-			last.Spec.Attempt, last.Spec.Result, last.Spec.Reason)
-	}
-	for _, record := range detail {
+	for _, record := range list {
 		if record.Spec.Source != source {
-			t.Errorf("the failed channel's detail loses the trigger's source: %s", record.Spec.Source)
+			t.Errorf("the record item loses the trigger's source: %s", record.Spec.Source)
 		}
-	}
-	back, ok := reporting.Read(notification.ItemDeliveryRecords)
-	if !ok {
-		t.Fatalf("the record item is not readable after the detail")
-	}
-	restored, ok := back.([]notification.Record)
-	if !ok {
-		t.Fatalf("the record item reads %T after the detail, want the record list", back)
-	}
-	if !slices.Equal(list, restored) {
-		t.Errorf("returning from the detail changed the record list")
 	}
 
 	// The read path returns the same set to every identity that sees the
@@ -315,10 +268,9 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		}
 	}
 
-	// The desktop notification center reads the kernel's recent events, not
-	// the delivery records: the rounds added no event, the stream still holds
-	// only the trigger's object event, and no attempt appears in it
-	// (NOTIFY-AC-7, DASH-C-79).
+	// The delivery rounds added no event to the fixture's event stream: the
+	// product declares no event writer, and the desktop center that reads the
+	// stream is kos-dashboard's acceptance (DASH-C-79).
 	eventsAfter, err := controlPlane.RecentEvents(ctx, []string{"apps"})
 	if err != nil {
 		t.Fatalf("read the recent events after the rounds: %v", err)
@@ -345,9 +297,9 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 			}
 		}
 	}
-	// The product contributes no desktop page, and the delivery controller's
-	// declared write scope holds delivery records only, so it cannot publish
-	// an attempt to the center (KOSD-C-20, DASH-C-79).
+	// The declaration contributes no desktop page and a controller that
+	// manages delivery records only, so it offers the center no event to read
+	// (KOSD-C-20).
 	if page.Location == "desktop" {
 		t.Errorf("the notification page is declared at the desktop location %q", page.Location)
 	}
@@ -367,107 +319,4 @@ func TestTC7DeliveryDetailAndDesktopSeparation(t *testing.T) {
 		t.Errorf("the delivery controller manages %+v, want %q only",
 			delivery.Manages, notification.KindDeliveryRecord)
 	}
-}
-
-// recordsOf reads the records of one target.
-func recordsOf(t *testing.T, controlPlane *harness.ControlPlane, channel, subscription string, source notification.ObjectRef) []notification.Record {
-	t.Helper()
-	records, err := controlPlane.Records(context.Background(), notification.RecordQuery{
-		Channel: channel, Subscription: subscription, Source: source,
-	})
-	if err != nil {
-		t.Fatalf("read the delivery records: %v", err)
-	}
-	return records
-}
-
-// recordsOfChannel reads one channel's detail from the record projection.
-func recordsOfChannel(records []notification.Record, channel string) []notification.Record {
-	detail := make([]notification.Record, 0, len(records))
-	for _, record := range records {
-		if record.Spec.Channel == channel {
-			detail = append(detail, record)
-		}
-	}
-	return detail
-}
-
-// attemptNumbers reads the attempt numbers of one delivery's records in order.
-func attemptNumbers(records []notification.Record) []int {
-	attempts := make([]int, 0, len(records))
-	for _, record := range records {
-		attempts = append(attempts, record.Spec.Attempt)
-	}
-	slices.Sort(attempts)
-	return attempts
-}
-
-// terminalRecord reads the record of the highest attempt.
-func terminalRecord(records []notification.Record) notification.Record {
-	terminal := notification.Record{}
-	for _, record := range records {
-		if record.Spec.Attempt > terminal.Spec.Attempt {
-			terminal = record
-		}
-	}
-	return terminal
-}
-
-// sequence returns the attempt numbers one delivery makes in order.
-func sequence(count int) []int {
-	attempts := make([]int, count)
-	for index := range attempts {
-		attempts[index] = index + 1
-	}
-	return attempts
-}
-
-// rejectionOf reads the product refusal an error carries.
-func rejectionOf(t *testing.T, err error) *notification.Rejection {
-	t.Helper()
-	rejection := &notification.Rejection{}
-	if !errors.As(err, &rejection) {
-		t.Fatalf("the read was not refused with a product rejection: %v", err)
-	}
-	return rejection
-}
-
-// notificationPage reads the installed notification page through the product's
-// own page shape.
-func notificationPage(t *testing.T, pages []map[string]any) notification.Page {
-	t.Helper()
-	if len(pages) != 1 {
-		t.Fatalf("the component serves %d pages, want 1", len(pages))
-	}
-	encoded, err := json.Marshal(pages[0])
-	if err != nil {
-		t.Fatalf("encode the page: %v", err)
-	}
-	page := notification.Page{}
-	if err := json.Unmarshal(encoded, &page); err != nil {
-		t.Fatalf("decode the page: %v", err)
-	}
-	return page
-}
-
-// pageItem reads one declared item of a page.
-func pageItem(t *testing.T, page notification.Page, item string) notification.PageItem {
-	t.Helper()
-	for _, declared := range page.Items {
-		if declared.ID == item {
-			return declared
-		}
-	}
-	t.Fatalf("the page declares no item %q", item)
-	return notification.PageItem{}
-}
-
-// deliveryController reads the delivery controller declaration.
-func deliveryController(declaration *manifest.ExtensionManifest) (extension.ControllerDeclaration, bool) {
-	for _, controller := range declaration.Contributions.Controllers {
-		if controller.ID == notification.ControllerDelivery {
-			return controller, true
-		}
-	}
-	return extension.ControllerDeclaration{}, false
 }

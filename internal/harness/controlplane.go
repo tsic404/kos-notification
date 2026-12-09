@@ -46,6 +46,13 @@ func NewControlPlane() *ControlPlane {
 // Controller returns the delivery controller wired to this control plane, with
 // the real webhook sender and the fixture clock.
 func (c *ControlPlane) Controller(now time.Time) notification.Controller {
+	return c.ControllerWithSender(now, notification.Webhook{})
+}
+
+// ControllerWithSender returns the controller wired to this control plane and a
+// caller-supplied sender, so a case can observe every message and every
+// channel's failure without owning a socket.
+func (c *ControlPlane) ControllerWithSender(now time.Time, sender notification.Sender) notification.Controller {
 	return notification.Controller{
 		Subscriptions: c,
 		Channels:      c,
@@ -53,7 +60,7 @@ func (c *ControlPlane) Controller(now time.Time) notification.Controller {
 		States:        c,
 		Secrets:       c,
 		Records:       c,
-		Sender:        notification.Webhook{},
+		Sender:        sender,
 		Now:           func() time.Time { return now },
 	}
 }

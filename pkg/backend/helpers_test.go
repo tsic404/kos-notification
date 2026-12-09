@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"net/http"
 	"sync"
 
 	"github.com/tsic404/kos-notification/pkg/notification"
@@ -38,4 +39,13 @@ func newBareServer(rounder RoundRunner) *Server {
 	server := &Server{rounder: rounder, log: loggerOf(nil)}
 	server.handler = server.routes()
 	return server
+}
+
+// roundTripFunc adapts one function to http.RoundTripper, so a sender case can
+// observe the request without a socket.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+// RoundTrip runs the scripted exchange.
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
 }

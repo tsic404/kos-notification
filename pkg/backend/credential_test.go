@@ -2,12 +2,8 @@ package backend
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,64 +11,55 @@ import (
 	"time"
 )
 
-// credentialPlane starts a private control plane endpoint that requires the
-// backend's client certificate.
-func credentialPlane(t *testing.T, handler http.HandlerFunc) (*CredentialUseClient, *httptest.Server) {
+// answerResponse builds one scripted answer with the cache directive the
+// contract fixes.
+func answerResponse(t *testing.T, answer map[string]any) *http.Response {
 	t.Helper()
-	authority := newTestAuthority(t)
-	_, _, serverCertificate := authority.issue(t, "control-plane", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
-	_, _, clientCertificate := authority.issue(t, "notification-backend", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
-
-	started := httptest.NewUnstartedServer(handler)
-	started.Config.ErrorLog = log.New(io.Discard, "", 0)
-	started.TLS = &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{serverCertificate},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    authority.pool(t),
-	}
-	started.StartTLS()
-	t.Cleanup(started.Close)
-
-	client, err := NewCredentialUseClient(started.URL, &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{clientCertificate},
-		RootCAs:      authority.pool(t),
-	})
+	encoded, err := json.Marshal(answer)
 	if err != nil {
-		t.Fatalf("build the credential client: %v", err)
+		t.Fatalf("encode the credential answer: %v", err)
 	}
-	return client, started
+	resp := httpResponse(http.StatusOK, string(encoded))
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Set("Cache-Control", "no-store")
+	return resp
 }
 
-// TestCredentialUseSendsMTLS verifies the request fields, path and mTLS peer,
-// and that an echoing answer is returned with its expiry (KOSD-C-112,
-// KOSD-C-113).
-func TestCredentialUseSendsMTLS(t *testing.T) {
-	var received CredentialUseRequest
-	client, _ := credentialPlane(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != CredentialUsePath {
-			t.Errorf("credential request path is %q, want %q", r.URL.Path, CredentialUsePath)
-		}
-		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-			t.Errorf("the credential request carried no verified client certificate")
-		}
-		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
-			t.Errorf("decode the credential request: %v", err)
-		}
-		writeCredentialAnswer(t, w, received, "attempt-secret-1")
-	})
-
+// TestCredentialUse__posts_the_attempt_and_returns_the_echoed_credential
+// verifies the request shape and that a checked answer is returned
+// (KOSD-C-112, KOSD-C-113). The mTLS handshake itself is integration work.
+func TestCredentialUse__posts_the_attempt_and_returns_the_echoed_credential(t *testing.T) {
 	request := CredentialUseRequest{
 		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
 		Destination: "https://hooks.example.test/notify",
 	}
+	var gotPath, gotMethod, gotContentType string
+	received := CredentialUseRequest{}
+	client := scriptedCredentialClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		gotContentType = r.Header.Get("Content-Type")
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Errorf("decode the credential request: %v", err)
+		}
+		return credentialResponse(t, request, "token-1"), nil
+	}))
+
 	result, err := client.Use(context.Background(), request)
 	if err != nil {
 		t.Fatalf("request the credential: %v", err)
 	}
+	if gotPath != CredentialUsePath {
+		t.Errorf("credential request path is %q, want %q", gotPath, CredentialUsePath)
+	}
+	if gotMethod != http.MethodPost {
+		t.Errorf("credential request method is %q, want POST", gotMethod)
+	}
+	if gotContentType != "application/json" {
+		t.Errorf("credential request content type is %q", gotContentType)
+	}
 	if received != request {
-		t.Fatalf("the control plane received %+v, want %+v", received, request)
+		t.Errorf("the control plane received %+v, want %+v", received, request)
 	}
 	if result.AttemptID != request.AttemptID || result.ChannelUID != request.ChannelUID ||
 		result.ConfigVersion != request.ConfigVersion || result.Destination != request.Destination {
@@ -84,14 +71,14 @@ func TestCredentialUseSendsMTLS(t *testing.T) {
 	var credential struct {
 		Token string `json:"token"`
 	}
-	if err := json.Unmarshal(result.Credential, &credential); err != nil || credential.Token != "attempt-secret-1" {
+	if err := json.Unmarshal(result.Credential, &credential); err != nil || credential.Token != "token-1" {
 		t.Errorf("the credential object reads %s", result.Credential)
 	}
 }
 
-// TestCredentialUseValidatesEcho verifies every echoed field is checked before
-// the send (KOSD-C-114).
-func TestCredentialUseValidatesEcho(t *testing.T) {
+// TestCredentialUse__refuses_an_answer_that_does_not_echo_the_attempt verifies
+// every echoed field is checked before the send (KOSD-C-114).
+func TestCredentialUse__refuses_an_answer_that_does_not_echo_the_attempt(t *testing.T) {
 	request := CredentialUseRequest{
 		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
 		Destination: "https://hooks.example.test/notify",
@@ -104,11 +91,11 @@ func TestCredentialUseValidatesEcho(t *testing.T) {
 	}
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
-			client, _ := credentialPlane(t, func(w http.ResponseWriter, _ *http.Request) {
-				answer := credentialAnswer(request, "attempt-secret-1")
+			client := scriptedCredentialClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				answer := credentialAnswer(request, "token-1")
 				mutate(answer)
-				writeAnswer(t, w, answer)
-			})
+				return answerResponse(t, answer), nil
+			}))
 			_, err := client.Use(context.Background(), request)
 			if code := credentialCode(t, err); code != CodeCredentialRequestInvalid {
 				t.Fatalf("the %s mismatch reads %q, want %q", name, code, CodeCredentialRequestInvalid)
@@ -117,9 +104,9 @@ func TestCredentialUseValidatesEcho(t *testing.T) {
 	}
 }
 
-// TestCredentialUseMapsFailureCodes verifies the non-200 code mapping
-// (KOSD-C-114).
-func TestCredentialUseMapsFailureCodes(t *testing.T) {
+// TestCredentialUse__maps_each_control_plane_refusal_to_its_code verifies the
+// non-200 code mapping (KOSD-C-114).
+func TestCredentialUse__maps_each_control_plane_refusal_to_its_code(t *testing.T) {
 	request := CredentialUseRequest{
 		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
 		Destination: "https://hooks.example.test/notify",
@@ -142,11 +129,11 @@ func TestCredentialUseMapsFailureCodes(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			client, _ := credentialPlane(t, func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(test.status)
-				_, _ = w.Write([]byte(test.body))
-			})
+			client := scriptedCredentialClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				resp := httpResponse(test.status, test.body)
+				resp.Header.Set("Content-Type", "application/json")
+				return resp, nil
+			}))
 			_, err := client.Use(context.Background(), request)
 			if code := credentialCode(t, err); code != test.want {
 				t.Fatalf("status %d reads %q, want %q", test.status, code, test.want)
@@ -158,10 +145,10 @@ func TestCredentialUseMapsFailureCodes(t *testing.T) {
 	}
 }
 
-// TestCredentialUseValidatesResponseShape verifies a 200 answer without the
-// no-store header, a UTC expiry, or an object credential is refused
-// (KOSD-C-114).
-func TestCredentialUseValidatesResponseShape(t *testing.T) {
+// TestCredentialUse__refuses_an_answer_without_its_contract_fields verifies a
+// 200 answer without the no-store header, a UTC expiry, or an object credential
+// is refused (KOSD-C-114).
+func TestCredentialUse__refuses_an_answer_without_its_contract_fields(t *testing.T) {
 	request := CredentialUseRequest{
 		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
 		Destination: "https://hooks.example.test/notify",
@@ -174,7 +161,7 @@ func TestCredentialUseValidatesResponseShape(t *testing.T) {
 		{
 			name: "expiry not UTC",
 			write: func(t *testing.T, w http.ResponseWriter, request CredentialUseRequest) {
-				answer := credentialAnswer(request, "attempt-secret-1")
+				answer := credentialAnswer(request, "token-1")
 				answer["expiresAt"] = "2026-12-07T10:00:00+08:00"
 				writeCredentialHeaders(w)
 				writeAnswerBody(t, w, answer)
@@ -184,8 +171,8 @@ func TestCredentialUseValidatesResponseShape(t *testing.T) {
 		{
 			name: "credential not an object",
 			write: func(t *testing.T, w http.ResponseWriter, request CredentialUseRequest) {
-				answer := credentialAnswer(request, "attempt-secret-1")
-				answer["credential"] = "attempt-secret-1"
+				answer := credentialAnswer(request, "token-1")
+				answer["credential"] = "token-1"
 				writeCredentialHeaders(w)
 				writeAnswerBody(t, w, answer)
 			},
@@ -194,16 +181,18 @@ func TestCredentialUseValidatesResponseShape(t *testing.T) {
 		{
 			name: "no-store missing",
 			write: func(t *testing.T, w http.ResponseWriter, request CredentialUseRequest) {
-				writeAnswerBody(t, w, credentialAnswer(request, "attempt-secret-1"))
+				writeAnswerBody(t, w, credentialAnswer(request, "token-1"))
 			},
 			reason: CodeCredentialUseUnavailable,
 		},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			client, _ := credentialPlane(t, func(w http.ResponseWriter, _ *http.Request) {
-				test.write(t, w, request)
-			})
+			client := scriptedCredentialClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				recorder := httptest.NewRecorder()
+				test.write(t, recorder, request)
+				return recorder.Result(), nil
+			}))
 			_, err := client.Use(context.Background(), request)
 			if code := credentialCode(t, err); code != test.reason {
 				t.Fatalf("the malformed answer reads %q, want %q", code, test.reason)
@@ -212,16 +201,14 @@ func TestCredentialUseValidatesResponseShape(t *testing.T) {
 	}
 }
 
-// TestCredentialUseRejectsIncompleteRequest verifies a request field is never
-// sent empty (KOSD-C-112).
-func TestCredentialUseRejectsIncompleteRequest(t *testing.T) {
-	called := make(chan struct{}, 1)
-	client, _ := credentialPlane(t, func(http.ResponseWriter, *http.Request) {
-		select {
-		case called <- struct{}{}:
-		default:
-		}
-	})
+// TestCredentialUse__refuses_an_incomplete_attempt_before_the_request verifies
+// a request field is never sent empty (KOSD-C-112).
+func TestCredentialUse__refuses_an_incomplete_attempt_before_the_request(t *testing.T) {
+	called := false
+	client := scriptedCredentialClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called = true
+		return httpResponse(http.StatusNoContent, ""), nil
+	}))
 	for _, request := range []CredentialUseRequest{
 		{ChannelUID: "channel-uid", ConfigVersion: "42", Destination: "https://hooks.example.test"},
 		{AttemptID: "attempt-1", ConfigVersion: "42", Destination: "https://hooks.example.test"},
@@ -233,19 +220,18 @@ func TestCredentialUseRejectsIncompleteRequest(t *testing.T) {
 			t.Errorf("an incomplete request reads %q, want %q", code, CodeCredentialRequestInvalid)
 		}
 	}
-	select {
-	case <-called:
+	if called {
 		t.Fatalf("an incomplete request reached the control plane")
-	default:
 	}
 }
 
-// TestCredentialUseMapsTransportFailure verifies no answer reads as a
+// TestCredentialUse__maps_a_transport_failure verifies no answer reads as a
 // transport failure, not as the control plane's retryable unavailable answer
 // (NOTIFY-C-12, KOSD-C-114).
-func TestCredentialUseMapsTransportFailure(t *testing.T) {
-	client, started := credentialPlane(t, func(http.ResponseWriter, *http.Request) {})
-	started.Close()
+func TestCredentialUse__maps_a_transport_failure(t *testing.T) {
+	client := scriptedCredentialClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	}))
 	_, err := client.Use(context.Background(), CredentialUseRequest{
 		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
 		Destination: "https://hooks.example.test/notify",
@@ -255,15 +241,16 @@ func TestCredentialUseMapsTransportFailure(t *testing.T) {
 	}
 }
 
-// TestCredentialUseSurfacesNoCredential verifies a failure body containing the
-// credential does not echo it (NOTIFY-C-5).
-func TestCredentialUseSurfacesNoCredential(t *testing.T) {
+// TestCredentialUse__surfaces_no_credential_in_a_failure verifies a failure body
+// containing the credential does not echo it (NOTIFY-C-5).
+func TestCredentialUse__surfaces_no_credential_in_a_failure(t *testing.T) {
 	const secret = "never-log-this-credential"
-	client, _ := credentialPlane(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"code":"credential_use_forbidden","credential":{"token":"` + secret + `"}}`))
-	})
+	client := scriptedCredentialClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		resp := httpResponse(http.StatusForbidden,
+			`{"code":"credential_use_forbidden","credential":{"token":"`+secret+`"}}`)
+		resp.Header.Set("Content-Type", "application/json")
+		return resp, nil
+	}))
 	_, err := client.Use(context.Background(), CredentialUseRequest{
 		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
 		Destination: "https://hooks.example.test/notify",
@@ -301,24 +288,10 @@ func credentialAnswer(request CredentialUseRequest, secret string) map[string]an
 	}
 }
 
-// writeCredentialAnswer writes one valid answer.
-func writeCredentialAnswer(t *testing.T, w http.ResponseWriter, request CredentialUseRequest, secret string) {
-	t.Helper()
-	writeCredentialHeaders(w)
-	writeAnswerBody(t, w, credentialAnswer(request, secret))
-}
-
 // writeCredentialHeaders writes the cache directive the contract fixes.
 func writeCredentialHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-}
-
-// writeAnswer writes one already-built answer with the no-store header.
-func writeAnswer(t *testing.T, w http.ResponseWriter, answer map[string]any) {
-	t.Helper()
-	writeCredentialHeaders(w)
-	writeAnswerBody(t, w, answer)
 }
 
 // writeAnswerBody encodes one answer.

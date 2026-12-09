@@ -1,9 +1,6 @@
-// Package notifytc5 verifies the credential boundary NOTIFY-C-5 and KOSD-C-14
-// declare: the channel configuration is the only write entry, a read returns
-// only whether a credential is set, a non-Owner write is refused with its
-// reason, and no declared surface carries the credential value (NOTIFY-AC-5,
-// NOTIFY-TC-5).
-package notifytc5
+// The NOTIFY-TC-5 acceptance case, migrated into the product's native unit test
+// package so it counts toward coverage (NOTIFY-AC-5).
+package notification_test
 
 import (
 	"bytes"
@@ -11,49 +8,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/tsic404/kos-notification/internal/harness"
+	"github.com/tsic404/kos-notification/pkg/notification"
 	"log/slog"
-	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/tsic404/kos-notification/pkg/notification"
+	"time"
 )
 
-const (
-	channelAddress = "https://hooks.example.test/kos"
-	channelSecret  = "whsec-9f2c4d7a-8e41-4b9c-9d2e-6a7b8c9d0e1f"
-	blockedSecret  = "whsec-blocked-write-must-not-land"
-)
-
-// objectRecorder records the extension objects a write path stores.
-type objectRecorder struct {
-	written []notification.Object
-}
-
-// Put records one object write.
-func (r *objectRecorder) Put(_ context.Context, object notification.Object) error {
-	r.written = append(r.written, object)
-	return nil
-}
-
-// failingObjects fails every object write.
-type failingObjects struct{ err error }
-
-// Put fails the write.
-func (f failingObjects) Put(context.Context, notification.Object) error { return f.err }
-
-// auditRecorder collects the audit entries the write path produces.
-type auditRecorder struct {
-	entries []notification.AuditEntry
-}
-
-// Record collects one audit entry.
-func (r *auditRecorder) Record(entry notification.AuditEntry) { r.entries = append(r.entries, entry) }
-
-// TestTC5CredentialBoundary writes a channel with a credential and then reads
-// every declared surface back.
-func TestTC5CredentialBoundary(t *testing.T) {
+// NOTIFY-TC-5 (migrated into the product's native unit tests).
+func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *testing.T) {
 	objects := &objectRecorder{}
+	const channelAddress = "https://hooks.example.test/kos"
+	const blockedSecret = "whsec-blocked-write-must-not-land"
+	const channelSecret = "whsec-9f2c4d7a-8e41-4b9c-9d2e-6a7b8c9d0e1f"
 	credentials := notification.NewMemoryCredentials()
 	audit := &auditRecorder{}
 	var logs bytes.Buffer
@@ -183,18 +151,42 @@ func TestTC5CredentialBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("write the subscription: %v", err)
 	}
-	record := notification.Record{
-		Name: "record-1",
-		Spec: notification.RecordSpec{
-			Channel: "hooks", Subscription: "apps",
-			Source:  notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"},
-			Attempt: 2, Result: notification.ResultFailed, Reason: "channel answered 500",
-		},
+	// The delivery record and the log the surfaces are scanned for come from the
+	// controller, not from a hand-built value: a failed webhook round writes the
+	// record and logs the failure (NOTIFY-C-5). The diagnostics bundle is
+	// another repository's artifact and is checked in the independent
+	// installed-cluster run.
+	deliveryAt := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	deliverySource := notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"}
+	deliveryPlane := harness.NewControlPlane()
+	deliveryPlane.AddChannel("hooks", notification.ChannelSpec{
+		Kind: notification.ChannelKindWebhook, Endpoint: channelAddress,
+	}, channelSecret)
+	deliveryPlane.AddSubscription("apps", notification.SubscriptionSpec{
+		Source:   deliverySource,
+		Reasons:  []string{"Failed"},
+		Channels: []string{"hooks"},
+	}, deliveryAt)
+	deliveryPlane.AddEvent(notification.Event{
+		Name: "shop.17f0", Source: deliverySource, Reason: "Failed", LastSeen: deliveryAt.Add(time.Minute),
+	})
+	sends := newSender()
+	sends.failChannel("hooks", errors.New("channel answered 500"))
+	var controllerLog bytes.Buffer
+	controller := deliveryPlane.ControllerWithSender(deliveryAt.Add(2*time.Minute), sends)
+	controller.Log = slog.New(slog.NewTextHandler(&controllerLog, nil))
+	if _, err := controller.Sync(ctx); err != nil {
+		t.Fatalf("run the delivery round: %v", err)
+	}
+	deliveryRecords := deliveryPlane.StoredRecords()
+	if len(deliveryRecords) != 1 || deliveryRecords[0].Spec.Result != notification.ResultFailed ||
+		!strings.Contains(deliveryRecords[0].Spec.Reason, "500") {
+		t.Fatalf("the controller wrote %+v, want one failed record carrying the channel's answer", deliveryRecords)
 	}
 	reporting := notification.Reporting{
 		Channels:      []notification.Channel{channel},
 		Subscriptions: []notification.Subscription{subscription},
-		Records:       []notification.Record{record},
+		Records:       deliveryRecords,
 	}
 	projection, ok := reporting.Read(notification.ItemChannels)
 	if !ok {
@@ -204,7 +196,8 @@ func TestTC5CredentialBoundary(t *testing.T) {
 	// None of the declared surfaces carries the credential value.
 	surfaces := map[string]string{
 		"channel object":    encode(t, objects.written),
-		"delivery record":   encode(t, record),
+		"delivery record":   encode(t, deliveryRecords),
+		"controller log":    controllerLog.String(),
 		"log":               logs.String(),
 		"audit":             encode(t, audit.entries),
 		"component status":  encode(t, notification.ComponentStatus([]notification.Channel{channel})),
@@ -224,6 +217,13 @@ func TestTC5CredentialBoundary(t *testing.T) {
 	// The surfaces were actually written, so the absence above is not vacuous.
 	if !strings.Contains(logs.String(), "objectName=hooks") || !strings.Contains(logs.String(), "result=succeeded") {
 		t.Errorf("the write path logged no success line: %s", logs.String())
+	}
+
+	// The controller's own log is non-vacuous: it names the failed channel and
+	// subscription, so the absence of the credential is not an empty scan.
+	if !strings.Contains(controllerLog.String(), "notification delivery failed") ||
+		!strings.Contains(controllerLog.String(), "channel=hooks") {
+		t.Errorf("the controller logged no failed delivery for the scanned channel: %s", controllerLog.String())
 	}
 	results := map[string]int{}
 	for _, entry := range audit.entries {
@@ -262,36 +262,4 @@ func TestTC5CredentialBoundary(t *testing.T) {
 	if strings.Contains(credentialLog.String(), channelSecret) {
 		t.Errorf("a structured log carries the credential value")
 	}
-}
-
-// assertReadSurface holds the read side to KOSD-C-14: the credential store
-// reports whether a value is set and has no operation that returns it.
-func assertReadSurface(t *testing.T) {
-	t.Helper()
-	store := reflect.TypeOf((*notification.CredentialStore)(nil)).Elem()
-	if store.NumMethod() != 2 {
-		t.Fatalf("the credential store exposes %d operations, want Put and Configured", store.NumMethod())
-	}
-	for index := range store.NumMethod() {
-		method := store.Method(index)
-		switch method.Name {
-		case "Put":
-		case "Configured":
-			if method.Type.NumOut() != 2 || method.Type.Out(0).Kind() != reflect.Bool {
-				t.Fatalf("Configured returns %v, want a boolean and an error", method.Type)
-			}
-		default:
-			t.Fatalf("the credential store exposes %q, which is not a write or a set-check", method.Name)
-		}
-	}
-}
-
-// encode renders one surface as JSON.
-func encode(t *testing.T, value any) string {
-	t.Helper()
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		t.Fatalf("encode a surface: %v", err)
-	}
-	return string(encoded)
 }

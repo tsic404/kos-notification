@@ -1,77 +1,45 @@
-// Package notifytc1 verifies delivery and records (NOTIFY-AC-1, NOTIFY-TC-1): a
-// matching event delivered to a configured channel leaves one record per
-// attempt with every declared field readable, the record set exposes the
-// attempt count and the terminal result, and no user may modify or delete a
-// record.
-package notifytc1
+// The NOTIFY-TC-1 acceptance case, migrated into the product's native unit test
+// package so it counts toward coverage (NOTIFY-AC-1).
+package notification_test
 
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
+	"github.com/tsic404/kos-notification/internal/harness"
+	"github.com/tsic404/kos-notification/pkg/notification"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
-
-	"github.com/tsic404/kos-notification/pkg/notification"
-	"github.com/tsic404/kos-notification/tests/acceptance/harness"
 )
 
-const (
-	channelName   = "hooks"
-	channelSecret = "whsec-tc1-delivery-secret"
-)
-
-// webhook records the deliveries one channel receives.
-type webhook struct {
-	mutex sync.Mutex
-	hits  int
-}
-
-// ServeHTTP accepts one delivery.
-func (w *webhook) ServeHTTP(response http.ResponseWriter, _ *http.Request) {
-	w.mutex.Lock()
-	defer w.mutex.Unlock()
-	w.hits++
-	response.WriteHeader(http.StatusNoContent)
-}
-
-// Hits returns how many deliveries the channel received.
-func (w *webhook) Hits() int {
-	w.mutex.Lock()
-	defer w.mutex.Unlock()
-	return w.hits
-}
-
-// TestTC1DeliveryAndRecord configures one channel and one subscription,
-// triggers two matching events and reads the delivery records back, then tries
-// to modify and delete one.
-func TestTC1DeliveryAndRecord(t *testing.T) {
+// TestSync__delivers_a_matching_event_and_records_each_attempt drives one
+// matching event through the product's sender boundary and reads back the
+// attempt's record (NOTIFY-TC-1).
+func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) {
 	ctx := context.Background()
+	const channelName = "hooks"
+	const channelSecret = "whsec-tc1-delivery-secret"
 	createdAt := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
 	now := createdAt.Add(10 * time.Minute)
+	eventAt := now.Add(-time.Minute)
 	source := notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"}
 
-	hooks := &webhook{}
-	server := httptest.NewServer(hooks)
-	defer server.Close()
-
+	sends := newSender()
 	controlPlane := harness.NewControlPlane()
-	controlPlane.AddChannel(channelName,
-		notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: server.URL}, channelSecret)
+	controlPlane.AddChannel(channelName, notification.ChannelSpec{
+		Kind: notification.ChannelKindWebhook, Endpoint: "https://hooks.example.test/kos",
+	}, channelSecret)
 	controlPlane.AddSubscription("apps", notification.SubscriptionSpec{
 		Source:   source,
 		Reasons:  []string{"Failed"},
 		Channels: []string{channelName},
 	}, createdAt)
 	controlPlane.AddEvent(notification.Event{
-		Name: "shop.17f0", Source: source, Reason: "Failed", LastSeen: now.Add(-time.Minute),
+		Name: "shop.17f0", Source: source, Reason: "Failed", LastSeen: eventAt,
 	})
 
-	controller := controlPlane.Controller(now)
+	controller := controlPlane.ControllerWithSender(now, sends)
 	report, err := controller.Sync(ctx)
 	if err != nil {
 		t.Fatalf("deliver the matching event: %v", err)
@@ -79,8 +47,33 @@ func TestTC1DeliveryAndRecord(t *testing.T) {
 	if report.Attempts != 1 || report.Delivered != 1 || report.Failed != 0 {
 		t.Fatalf("the round reported %+v, want one delivered attempt", report)
 	}
-	if hits := hooks.Hits(); hits != 1 {
+	if hits := sends.Hits(channelName); hits != 1 {
 		t.Fatalf("the channel received %d deliveries, want 1", hits)
+	}
+
+	// The channel received the trigger's own identity, not another event's, and
+	// the attempt used the channel's registered credential (NOTIFY-C-3).
+	attempts := sends.attemptsFor(channelName)
+	if len(attempts) != 1 {
+		t.Fatalf("the channel has %d attempts, want 1", len(attempts))
+	}
+	message := attempts[0].Message
+	if message.Subscription != "apps" || message.Channel != channelName {
+		t.Errorf("the delivery names subscription %q channel %q, want apps/%q",
+			message.Subscription, message.Channel, channelName)
+	}
+	if message.Source != source {
+		t.Errorf("the delivery is about %+v, want %+v", message.Source, source)
+	}
+	if message.Kind != notification.TriggerKindEvent || message.Reason != "Failed" {
+		t.Errorf("the delivery reads kind %q reason %q, want the event's Failed",
+			message.Kind, message.Reason)
+	}
+	if !message.At.Equal(eventAt) {
+		t.Errorf("the delivery happened at %s, want the event's %s", message.At, eventAt)
+	}
+	if attempts[0].Secret != channelSecret {
+		t.Errorf("the sender received a credential other than the channel's registered one")
 	}
 
 	// The attempt left one record carrying every field the contract names.
@@ -120,14 +113,23 @@ func TestTC1DeliveryAndRecord(t *testing.T) {
 
 	// A second matching event is a second delivery: its own attempt numbering
 	// starts over, and replaying a round adds no attempt (NOTIFY-C-2).
+	secondAt := now.Add(-30 * time.Second)
 	controlPlane.AddEvent(notification.Event{
-		Name: "shop.17f1", Source: source, Reason: "Failed", LastSeen: now.Add(-30 * time.Second),
+		Name: "shop.17f1", Source: source, Reason: "Failed", LastSeen: secondAt,
 	})
 	if _, err := controller.Sync(ctx); err != nil {
 		t.Fatalf("deliver the second matching event: %v", err)
 	}
-	if hits := hooks.Hits(); hits != 2 {
+	if hits := sends.Hits(channelName); hits != 2 {
 		t.Fatalf("the channel received %d deliveries after two matches, want 2", hits)
+	}
+	attempts = sends.attemptsFor(channelName)
+	if len(attempts) != 2 {
+		t.Fatalf("the channel has %d attempts after two matches, want 2", len(attempts))
+	}
+	if !attempts[1].Message.At.Equal(secondAt) || attempts[1].Message.Reason != "Failed" {
+		t.Errorf("the second delivery reads %s/%q, want the second event's %s/Failed",
+			attempts[1].Message.At, attempts[1].Message.Reason, secondAt)
 	}
 	records = recordsOf(t, controlPlane, channelName, "apps", source)
 	if len(records) != 2 {
@@ -147,7 +149,7 @@ func TestTC1DeliveryAndRecord(t *testing.T) {
 	if len(recordsOf(t, controlPlane, channelName, "apps", source)) != 2 {
 		t.Fatalf("a replayed round added a record")
 	}
-	if hits := hooks.Hits(); hits != 2 {
+	if hits := sends.Hits(channelName); hits != 2 {
 		t.Fatalf("a replayed round delivered again: %d deliveries", hits)
 	}
 
@@ -173,37 +175,4 @@ func TestTC1DeliveryAndRecord(t *testing.T) {
 			t.Errorf("the page offers the user write entry %q on delivery records", entry.ID)
 		}
 	}
-}
-
-// recordsOf reads the records of one target.
-func recordsOf(t *testing.T, controlPlane *harness.ControlPlane, channel, subscription string, source notification.ObjectRef) []notification.Record {
-	t.Helper()
-	records, err := controlPlane.Records(context.Background(), notification.RecordQuery{
-		Channel: channel, Subscription: subscription, Source: source,
-	})
-	if err != nil {
-		t.Fatalf("read the delivery records: %v", err)
-	}
-	return records
-}
-
-// attemptNumbers reads the attempt numbers of one delivery's records in order.
-func attemptNumbers(records []notification.Record) []int {
-	attempts := make([]int, 0, len(records))
-	for _, record := range records {
-		attempts = append(attempts, record.Spec.Attempt)
-	}
-	slices.Sort(attempts)
-	return attempts
-}
-
-// terminalRecord reads the record of the highest attempt.
-func terminalRecord(records []notification.Record) notification.Record {
-	terminal := notification.Record{}
-	for _, record := range records {
-		if record.Spec.Attempt > terminal.Spec.Attempt {
-			terminal = record
-		}
-	}
-	return terminal
 }
