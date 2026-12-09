@@ -115,7 +115,7 @@ func (c *Controller) Sync(ctx context.Context) (Report, error) {
 	if err != nil {
 		return report, fmt.Errorf("list the subscriptions: %w", err)
 	}
-	events, err := c.Events.RecentEvents(ctx)
+	events, err := c.Events.RecentEvents(ctx, eventNamespaces(subscriptions))
 	if err != nil {
 		return report, fmt.Errorf("read the recent events: %w", err)
 	}
@@ -125,6 +125,27 @@ func (c *Controller) Sync(ctx context.Context) (Report, error) {
 		c.syncSubscription(ctx, subscription, events, window, now, &report)
 	}
 	return report, nil
+}
+
+// eventNamespaces collects the namespaces the round must read the event window
+// from: the namespaces the subscribed sources live in. The backend's read grant
+// is per approved namespace and never cluster-wide, so the round asks for these
+// and for nothing else (KOSD-C-118). A cluster-scoped source names no namespace
+// and its events are outside what that grant can enumerate; its state changes
+// still trigger.
+func eventNamespaces(subscriptions []SubscriptionState) []string {
+	seen := make(map[string]bool, len(subscriptions))
+	namespaces := make([]string, 0, len(subscriptions))
+	for _, subscription := range subscriptions {
+		namespace := subscription.Spec.Source.Namespace
+		if namespace == "" || seen[namespace] {
+			continue
+		}
+		seen[namespace] = true
+		namespaces = append(namespaces, namespace)
+	}
+	slices.Sort(namespaces)
+	return namespaces
 }
 
 // validate reports a controller that cannot run a round.
@@ -221,13 +242,14 @@ func matchedEventTriggers(subscription SubscriptionState, events []Event, window
 // or transitions back produces a new digest, while the same observed state
 // replayed produces the same one (NOTIFY-C-2).
 func (c *Controller) stateTrigger(ctx context.Context, subscription SubscriptionState, report *Report) (Trigger, bool) {
-	state, found, err := c.States.ObjectState(ctx, subscription.Spec.Source)
+	source := normalSource(subscription.Spec.Source)
+	state, found, err := c.States.ObjectState(ctx, source)
 	if err != nil {
 		report.Problems = append(report.Problems,
 			fmt.Sprintf("读取订阅 %s 的来源对象状态失败：%v", subscription.Name, err))
 		return Trigger{}, false
 	}
-	if !found || state.Ref != subscription.Spec.Source || len(state.Conditions) == 0 {
+	if !found || normalSource(state.Ref) != source || len(state.Conditions) == 0 {
 		return Trigger{}, false
 	}
 	key, newest, ok := conditionKey(state.Conditions)
@@ -250,7 +272,7 @@ func (c *Controller) stateTrigger(ctx context.Context, subscription Subscription
 // the trigger is about. Every part of the identity is compared, so a
 // subscription names one source object (NOTIFY-C-2).
 func matchesSource(wanted, got ObjectRef) bool {
-	return wanted == got
+	return normalSource(wanted) == normalSource(got)
 }
 
 // matchesReason applies the subscription's reason list; an empty list admits

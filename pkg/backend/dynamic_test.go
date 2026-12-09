@@ -1,10 +1,18 @@
 package backend
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/tsic404/kos-notification/pkg/notification"
 )
@@ -148,5 +156,170 @@ func TestEventOfSkipsUndatedEvents(t *testing.T) {
 		t.Fatalf("project the event: %v", err)
 	} else if ok {
 		t.Fatalf("an event without a timestamp was projected")
+	}
+}
+
+// TestChannelOfIncludesCredentialRevision verifies NOTIFY-C-10's credential
+// half: a credential-only change does not touch the channel specification, so
+// the projected config version must also carry the control plane's credential
+// revision.
+func TestChannelOfIncludesCredentialRevision(t *testing.T) {
+	object := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": notification.APIGroup + "/" + notification.ObjectVersion,
+		"kind":       notification.KindChannel,
+		"metadata": map[string]any{
+			"name":            "hooks",
+			"uid":             "channel-uid",
+			"resourceVersion": "17",
+			"annotations": map[string]any{
+				notification.CredentialRevisionAnnotation: "rev-2",
+			},
+		},
+		"spec": map[string]any{
+			"kind":     notification.ChannelKindWebhook,
+			"endpoint": "https://hooks.example.test/notify",
+		},
+	}}
+	channel, err := channelOf(object)
+	if err != nil {
+		t.Fatalf("project the channel: %v", err)
+	}
+	if channel.ConfigVersion != "17:rev-2" {
+		t.Fatalf("config version = %q, want 17:rev-2", channel.ConfigVersion)
+	}
+
+	delete(object.Object["metadata"].(map[string]any), "annotations")
+	channel, err = channelOf(object)
+	if err != nil {
+		t.Fatalf("project the channel without a revision: %v", err)
+	}
+	if channel.ConfigVersion != "17" {
+		t.Fatalf("config version without a credential revision = %q, want 17", channel.ConfigVersion)
+	}
+}
+
+// eventObject builds one core Event about a source object.
+func eventObject(namespace, name, source, reason string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Event",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"involvedObject": map[string]any{
+			"apiVersion": "kos.tsic.top/v1beta1", "kind": notification.KindApplication,
+			"namespace": namespace, "name": source,
+		},
+		"reason": reason,
+		"series": map[string]any{"lastObservedTime": "2026-12-07T09:59:00Z"},
+	}}
+}
+
+// TestRecentEvents__lists_each_namespace_without_a_cluster_read pins the
+// adapter to per-namespace reads: every list it issues names a namespace, so no
+// request ever asks for a cluster-wide event stream (KOSD-C-118).
+func TestRecentEvents__lists_each_namespace_without_a_cluster_read(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{EventResource: "EventList"},
+		eventObject("apps", "shop.1", "shop", "Failed"),
+		eventObject("team-a", "blog.1", "blog", "Failed"),
+	)
+	reader, err := NewDynamicReader(client, nil)
+	if err != nil {
+		t.Fatalf("build the reader: %v", err)
+	}
+	events, err := reader.RecentEvents(context.Background(), []string{"apps", "team-a"})
+	if err != nil {
+		t.Fatalf("read the events: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want one per namespace", events)
+	}
+	listed := map[string]bool{}
+	for _, action := range client.Actions() {
+		if action.GetVerb() != "list" {
+			continue
+		}
+		namespace := action.GetNamespace()
+		if namespace == "" {
+			t.Fatalf("the adapter issued a cluster-wide list: %+v", action)
+		}
+		listed[namespace] = true
+	}
+	for _, namespace := range []string{"apps", "team-a"} {
+		if !listed[namespace] {
+			t.Fatalf("the adapter did not list %s: %v", namespace, listed)
+		}
+	}
+}
+
+// TestRecentEvents__skips_a_namespace_outside_the_read_grant pins the refusal
+// boundary: a namespace the identity may not read is skipped instead of failing
+// the whole round, and no cluster-wide list stands in for it (KOSD-C-118).
+func TestRecentEvents__skips_a_namespace_outside_the_read_grant(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{EventResource: "EventList"},
+		eventObject("apps", "shop.1", "shop", "Failed"),
+	)
+	client.PrependReactor("list", "events", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "other" {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Resource: "events"}, "", errors.New("outside the read grant"))
+		}
+		return false, nil, nil
+	})
+	reader, err := NewDynamicReader(client, nil)
+	if err != nil {
+		t.Fatalf("build the reader: %v", err)
+	}
+	events, err := reader.RecentEvents(context.Background(), []string{"apps", "other"})
+	if err != nil {
+		t.Fatalf("one refused namespace stopped the round: %v", err)
+	}
+	if len(events) != 1 || events[0].Name != "apps/shop.1" {
+		t.Fatalf("events = %+v, want the authorized namespace's event", events)
+	}
+}
+
+// TestSourceResource__resolves_a_source_that_names_its_group pins the source
+// resolution: a reference written with an apiVersion resolves to the same
+// resource as one written with the bare group, through the mapper when it has
+// the class and by the kernel class table otherwise (NOTIFY-C-2).
+func TestSourceResource__resolves_a_source_that_names_its_group(t *testing.T) {
+	mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: notification.APIGroup, Version: notification.ObjectVersion}})
+	mapper.Add(schema.GroupVersionKind{
+		Group: notification.APIGroup, Version: notification.ObjectVersion, Kind: notification.KindChannel,
+	}, apimeta.RESTScopeNamespace)
+	reader := &DynamicReader{Mapper: mapper}
+
+	cases := map[string]struct {
+		ref  notification.ObjectRef
+		want schema.GroupVersionResource
+	}{
+		"versioned extension group": {
+			ref: notification.ObjectRef{
+				APIGroup: notification.APIGroup + "/" + notification.ObjectVersion, Kind: notification.KindChannel,
+			},
+			want: ChannelResource,
+		},
+		"versioned kernel group": {
+			ref: notification.ObjectRef{
+				APIGroup: applicationGroup + "/v1beta1", Kind: notification.KindApplication,
+			},
+			want: schema.GroupVersionResource{Group: applicationGroup, Version: "v1beta1", Resource: "applications"},
+		},
+		"bare kernel group": {
+			ref:  notification.ObjectRef{APIGroup: applicationGroup, Kind: notification.KindApplication},
+			want: schema.GroupVersionResource{Group: applicationGroup, Version: "v1beta1", Resource: "applications"},
+		},
+	}
+	for name, test := range cases {
+		got, err := reader.sourceResource(test.ref)
+		if err != nil {
+			t.Fatalf("%s: resolve: %v", name, err)
+		}
+		if got != test.want {
+			t.Fatalf("%s: resolved %v, want %v", name, got, test.want)
+		}
 	}
 }

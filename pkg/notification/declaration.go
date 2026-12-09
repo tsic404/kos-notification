@@ -139,7 +139,7 @@ func Manifest() map[string]any {
 		"apiGroup":         APIGroup,
 		"contributions": map[string]any{
 			"objectClasses": asRecords(objectClasses()),
-			"controllers":   asRecords([]extension.ControllerDeclaration{controller()}),
+			"controllers":   []any{controller()},
 			"pages":         asRecords(Pages()),
 		},
 		"dependencies":  map[string]any{},
@@ -171,23 +171,36 @@ func objectClasses() []extension.ObjectClassDeclaration {
 	}
 }
 
+// ControllerImage is the digest-pinned image the installation runs for the
+// delivery controller. The release build supplies it through the packer's
+// --controller-image flag (or -ldflags -X); the source tree carries none, so a
+// package packed without it declares no runtime and the control plane reports
+// ControllerRuntimeMissing instead of starting an image nobody approved.
+var ControllerImage string
+
 // controller declares the delivery controller: it serves the delivery record
-// class and writes only inside the extension's own group (KOSD-C-20).
-//
-// Two declaration fields are staged rather than dropped. runtime.image (a
-// digest-pinned backend image) needs the SDK's ControllerRuntime and the
-// kosd-side reader; both arrive with the p5/p6 slices, and the release build
-// stamps the published digest because no image exists at source time.
-// observes (the core Event stream plus the two extension classes) needs the
-// SDK's observes field and the kernel's core-Event sweep, which is a separate
-// kosd/SDK handoff; until then the kernel schedules only the classes it already
-// sweeps and rounds do not start from new events.
-func controller() extension.ControllerDeclaration {
-	return extension.ControllerDeclaration{
-		ID:      ControllerDelivery,
-		Manages: []extension.GroupKind{{Group: APIGroup, Kind: KindDeliveryRecord}},
-		Scope:   extension.ControllerScope{Groups: []string{APIGroup}},
+// class, writes only inside the extension's own group (KOSD-C-20), and is
+// triggered by channel and subscription changes (KOSD-C-79, NOTIFY-C-2).
+func controller() map[string]any {
+	declared := map[string]any{
+		"id":      ControllerDelivery,
+		"manages": []any{map[string]any{"group": APIGroup, "kind": KindDeliveryRecord}},
+		"scope":   map[string]any{"groups": []any{APIGroup}},
+		// Channel and subscription changes start a round; writes to the managed
+		// delivery record already trigger through manages (KOSD-C-79). New
+		// kernel events do not start a round yet: core Event is outside
+		// KOSD-C-78's observation vocabulary and the kernel has no core-event
+		// sweep, so event-triggered delivery is an open handoff that needs a
+		// kernel/design decision (owner: Vulcan).
+		"observes": []any{
+			map[string]any{"group": APIGroup, "kind": KindChannel},
+			map[string]any{"group": APIGroup, "kind": KindSubscription},
+		},
 	}
+	if ControllerImage != "" {
+		declared["runtime"] = map[string]any{"image": ControllerImage}
+	}
+	return declared
 }
 
 // permissions declares what the contributions read and which session roles may
@@ -319,3 +332,8 @@ type AuditEntry struct {
 type AuditWriter interface {
 	Record(entry AuditEntry)
 }
+
+// CredentialRevisionAnnotation marks the control plane's credential revision on
+// a channel; its value is an opaque non-sensitive token, never the credential
+// (KOSD-C-14, NOTIFY-C-10).
+const CredentialRevisionAnnotation = APIGroup + "/credential-revision"

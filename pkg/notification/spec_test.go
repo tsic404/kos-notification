@@ -96,3 +96,22 @@ func TestNoUserRoleWritesTheRecord(t *testing.T) {
 		t.Errorf("an undeclared class is writable")
 	}
 }
+
+// TestMatchesSource__treats_a_versioned_group_as_the_same_source pins the
+// reference canonical form: a subscription that stored the apiVersion it was
+// read from still names the same source as the record or event that carries the
+// bare group, so a matching delivery is not rejected on spelling (NOTIFY-C-2).
+func TestMatchesSource__treats_a_versioned_group_as_the_same_source(t *testing.T) {
+	declared := ObjectRef{
+		APIGroup: SourceGroup + "/v1beta1", Kind: KindApplication,
+		Namespace: "apps", Name: "shop",
+	}
+	observed := ObjectRef{Kind: KindApplication, Namespace: "apps", Name: "shop"}
+	if !matchesSource(declared, observed) {
+		t.Fatalf("a versioned group did not match its own source: %+v vs %+v", declared, observed)
+	}
+	other := ObjectRef{Kind: KindApplication, Namespace: "apps", Name: "blog"}
+	if matchesSource(declared, other) {
+		t.Fatalf("a different object matched: %+v vs %+v", declared, other)
+	}
+}
