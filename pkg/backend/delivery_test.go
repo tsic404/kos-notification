@@ -3,11 +3,13 @@ package backend
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"sort"
 	"strings"
@@ -30,6 +32,9 @@ type deliveryFixture struct {
 	events        []notification.Event
 	states        map[notification.ObjectRef]notification.ObjectState
 	records       []notification.Record
+	// transport is the scripted channel transport; nil fails the send with an
+	// unreachable destination.
+	transport http.RoundTripper
 	// eventNamespaces records the namespaces the last round asked the event
 	// source for, so a test can assert the read was scoped rather than
 	// cluster-wide (KOSD-C-118).
@@ -146,30 +151,71 @@ func newDeliveryController(f *deliveryFixture, grants notification.SecretSource,
 		States:        f,
 		Secrets:       grants,
 		Records:       f,
-		Sender:        WebhookSender{Now: clock},
+		Sender:        WebhookSender{Now: clock, Transport: f.transport},
 		Now:           clock,
 		Log:           log,
 	}
 }
 
-// TestDeliveryWritesSuccessRecord verifies one accepted send writes the
+// httpResponse builds one scripted answer.
+func httpResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// scriptedCredentialClient returns a credential client whose transport is the
+// supplied script, so request and answer handling is tested without a socket.
+func scriptedCredentialClient(t *testing.T, transport http.RoundTripper) *CredentialUseClient {
+	t.Helper()
+	client, err := NewCredentialUseClient("https://control-plane.example.test", &tls.Config{MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatalf("build the credential client: %v", err)
+	}
+	client.http = &http.Client{Transport: transport}
+	return client
+}
+
+// credentialAnswerJSON renders one valid echo for a scripted transport.
+func credentialAnswerJSON(t *testing.T, request CredentialUseRequest, secret string) string {
+	t.Helper()
+	encoded, err := json.Marshal(credentialAnswer(request, secret))
+	if err != nil {
+		t.Fatalf("encode the credential answer: %v", err)
+	}
+	return string(encoded)
+}
+
+// credentialResponse builds one valid credential answer with the cache
+// directive the contract fixes.
+func credentialResponse(t *testing.T, request CredentialUseRequest, secret string) *http.Response {
+	t.Helper()
+	resp := httpResponse(http.StatusOK, credentialAnswerJSON(t, request, secret))
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Set("Cache-Control", "no-store")
+	return resp
+}
+
+// TestDelivery__writes_a_delivered_record_for_an_accepted_send verifies one accepted send writes the
 // attempt's record with no reason (NOTIFY-C-3).
-func TestDeliveryWritesSuccessRecord(t *testing.T) {
+func TestDelivery__writes_a_delivered_record_for_an_accepted_send(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	received := make(chan notification.Message, 1)
-	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		message := notification.Message{}
-		if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	var received notification.Message
+	fixture.transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.String() != fixture.channels["hooks"].Endpoint {
+			t.Errorf("the send went to %q, want the channel endpoint", request.URL)
+		}
+		if err := json.NewDecoder(request.Body).Decode(&received); err != nil {
 			t.Errorf("decode the message: %v", err)
 		}
-		received <- message
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer webhook.Close()
-
-	fixture := newDeliveryFixture(now, webhook.URL)
+		return httpResponse(http.StatusNoContent, ""), nil
+	})
 	grants := &grantStub{grant: notification.CredentialGrant{
-		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
 	var logs bytes.Buffer
 	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
@@ -189,17 +235,23 @@ func TestDeliveryWritesSuccessRecord(t *testing.T) {
 		t.Fatalf("the record reads attempt %d result %q reason %q",
 			record.Spec.Attempt, record.Spec.Result, record.Spec.Reason)
 	}
-	message := <-received
+	message := received
 	if message.Subscription != "apps" || message.Channel != "hooks" || message.Reason != "Failed" {
 		t.Errorf("the channel received %+v", message)
+	}
+	if message.Source != (notification.ObjectRef{Kind: notification.KindApplication, Namespace: "apps", Name: "shop"}) {
+		t.Errorf("the channel received the source %+v", message.Source)
+	}
+	if message.Kind != notification.TriggerKindEvent {
+		t.Errorf("the channel received the kind %q, want an event", message.Kind)
 	}
 	assertNoCredential(t, fixture.records, logs.String())
 }
 
-// TestDeliveryRecordsCredentialFailureCodes verifies every credential failure
+// TestDelivery__records_each_credential_failure_code_and_stops_at_the_bound verifies every credential failure
 // code becomes the record reason and the delivery retries to the bound
 // (NOTIFY-C-4, NOTIFY-C-12).
-func TestDeliveryRecordsCredentialFailureCodes(t *testing.T) {
+func TestDelivery__records_each_credential_failure_code_and_stops_at_the_bound(t *testing.T) {
 	codes := []string{
 		CodeCredentialUseForbidden,
 		CodeCredentialRequestInvalid,
@@ -212,13 +264,12 @@ func TestDeliveryRecordsCredentialFailureCodes(t *testing.T) {
 	for _, code := range codes {
 		t.Run(code, func(t *testing.T) {
 			now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-			hits := atomic.Int32{}
-			webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			var hits atomic.Int32
+			fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+			fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 				hits.Add(1)
-				w.WriteHeader(http.StatusNoContent)
-			}))
-			defer webhook.Close()
-			fixture := newDeliveryFixture(now, webhook.URL)
+				return httpResponse(http.StatusNoContent, ""), nil
+			})
 			grants := &grantStub{err: &CredentialError{
 				Code: code, StatusCode: http.StatusForbidden, cause: errors.New("detail"),
 			}}
@@ -261,18 +312,16 @@ func TestDeliveryRecordsCredentialFailureCodes(t *testing.T) {
 	}
 }
 
-// TestDeliveryRecordsResponseCode verifies a destination response becomes the
+// TestDelivery__records_the_destination_response_code_as_the_reason verifies a destination response becomes the
 // attempt's reason (NOTIFY-C-12).
-func TestDeliveryRecordsResponseCode(t *testing.T) {
+func TestDelivery__records_the_destination_response_code_as_the_reason(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer webhook.Close()
-
-	fixture := newDeliveryFixture(now, webhook.URL)
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResponse(http.StatusBadGateway, ""), nil
+	})
 	grants := &grantStub{grant: notification.CredentialGrant{
-		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
 	var logs bytes.Buffer
 	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
@@ -286,17 +335,16 @@ func TestDeliveryRecordsResponseCode(t *testing.T) {
 	assertNoCredential(t, fixture.records, logs.String())
 }
 
-// TestDeliveryRecordsTransportFailure verifies an unreachable destination reads
+// TestDelivery__records_a_transport_failure_as_credential_transport_failed verifies an unreachable destination reads
 // credential_transport_failed (NOTIFY-C-12).
-func TestDeliveryRecordsTransportFailure(t *testing.T) {
+func TestDelivery__records_a_transport_failure_as_credential_transport_failed(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	closed := httptest.NewServer(http.NotFoundHandler())
-	unreachable := closed.URL
-	closed.Close()
-
-	fixture := newDeliveryFixture(now, unreachable)
+	fixture := newDeliveryFixture(now, "https://unreachable.example.test/notify")
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	})
 	grants := &grantStub{grant: notification.CredentialGrant{
-		Secret: deliverySecret, Destination: unreachable, ExpiresAt: now.Add(time.Minute),
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
 	controller := newDeliveryController(fixture, grants, nil)
 	syncUntilSettled(t, controller, fixture)
@@ -307,20 +355,18 @@ func TestDeliveryRecordsTransportFailure(t *testing.T) {
 	}
 }
 
-// TestDeliveryRecordsExpiredGrant verifies a grant that expired before the send
+// TestDelivery__refuses_an_expired_grant_before_the_send verifies a grant that expired before the send
 // is never used (NOTIFY-C-11, NOTIFY-C-12).
-func TestDeliveryRecordsExpiredGrant(t *testing.T) {
+func TestDelivery__refuses_an_expired_grant_before_the_send(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	hits := atomic.Int32{}
-	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var hits atomic.Int32
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		hits.Add(1)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer webhook.Close()
-
-	fixture := newDeliveryFixture(now, webhook.URL)
+		return httpResponse(http.StatusNoContent, ""), nil
+	})
 	grants := &grantStub{grant: notification.CredentialGrant{
-		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(-time.Second),
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(-time.Second),
 	}}
 	controller := newDeliveryController(fixture, grants, nil)
 	syncUntilSettled(t, controller, fixture)
@@ -334,24 +380,23 @@ func TestDeliveryRecordsExpiredGrant(t *testing.T) {
 	}
 }
 
-// TestDeliveryRejectsRedirect verifies a redirect is recorded rather than
+// TestDelivery__records_a_redirect_as_the_response_code_and_does_not_follow verifies a redirect is recorded rather than
 // followed (NOTIFY-C-11).
-func TestDeliveryRejectsRedirect(t *testing.T) {
+func TestDelivery__records_a_redirect_as_the_response_code_and_does_not_follow(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	followed := atomic.Int32{}
-	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		followed.Add(1)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer destination.Close()
-	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
-	}))
-	defer redirect.Close()
-
-	fixture := newDeliveryFixture(now, redirect.URL)
+	var calls atomic.Int32
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		if request.URL.String() != fixture.channels["hooks"].Endpoint {
+			t.Errorf("the redirect was followed to %q", request.URL)
+		}
+		resp := httpResponse(http.StatusTemporaryRedirect, "")
+		resp.Header.Set("Location", "https://elsewhere.example.test/next")
+		return resp, nil
+	})
 	grants := &grantStub{grant: notification.CredentialGrant{
-		Secret: deliverySecret, Destination: redirect.URL, ExpiresAt: now.Add(time.Minute),
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
 	controller := newDeliveryController(fixture, grants, nil)
 	report, err := controller.Sync(context.Background())
@@ -364,40 +409,38 @@ func TestDeliveryRejectsRedirect(t *testing.T) {
 	if reason := fixture.records[0].Spec.Reason; reason != "307" {
 		t.Fatalf("the redirect reason is %q, want the response code 307", reason)
 	}
-	if followed.Load() != 0 {
-		t.Fatalf("the sender followed the redirect to %d requests", followed.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("the sender followed the redirect to %d requests", calls.Load())
 	}
 }
 
-// TestDeliveryUsesFreshCredentialPerAttempt verifies the credential request is
+// TestDelivery__requests_a_fresh_credential_for_each_attempt verifies the credential request is
 // made before each send, names the channel identity, and gets a fresh attempt
 // id per try (NOTIFY-C-10, NOTIFY-C-11).
-func TestDeliveryUsesFreshCredentialPerAttempt(t *testing.T) {
+func TestDelivery__requests_a_fresh_credential_for_each_attempt(t *testing.T) {
 	var mutex sync.Mutex
 	requests := []CredentialUseRequest{}
-	client, _ := credentialPlane(t, func(w http.ResponseWriter, r *http.Request) {
-		request := CredentialUseRequest{}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	client := scriptedCredentialClient(t, roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		credentialRequest := CredentialUseRequest{}
+		if err := json.NewDecoder(request.Body).Decode(&credentialRequest); err != nil {
 			t.Errorf("decode the credential request: %v", err)
 		}
 		mutex.Lock()
-		requests = append(requests, request)
+		requests = append(requests, credentialRequest)
 		mutex.Unlock()
-		writeCredentialAnswer(t, w, request, deliverySecret)
-	})
+		return credentialResponse(t, credentialRequest, deliverySecret), nil
+	}))
 
 	now := time.Now().UTC().Add(-time.Minute)
-	var hits atomic.Int32
-	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if hits.Add(1) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+	var attempts atomic.Int32
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if attempts.Add(1) == 1 {
+			return httpResponse(http.StatusServiceUnavailable, ""), nil
 		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer webhook.Close()
+		return httpResponse(http.StatusNoContent, ""), nil
+	})
 
-	fixture := newDeliveryFixture(now, webhook.URL)
 	credentials, err := NewChannelCredentials(client)
 	if err != nil {
 		t.Fatalf("build the credential source: %v", err)
@@ -428,7 +471,8 @@ func TestDeliveryUsesFreshCredentialPerAttempt(t *testing.T) {
 		t.Fatalf("both attempts used the same attempt id %q", requests[0].AttemptID)
 	}
 	for _, request := range requests {
-		if request.ChannelUID != "channel-uid" || request.ConfigVersion != "17" || request.Destination != webhook.URL {
+		if request.ChannelUID != "channel-uid" || request.ConfigVersion != "17" ||
+			request.Destination != fixture.channels["hooks"].Endpoint {
 			t.Errorf("the credential request names %+v", request)
 		}
 	}
@@ -454,7 +498,7 @@ func assertNoCredential(t *testing.T, records []notification.Record, logs string
 // syncUntilSettled runs rounds until one adds no record.
 func syncUntilSettled(t *testing.T, controller *notification.Controller, fixture *deliveryFixture) int {
 	t.Helper()
-	for round := 0; round < notification.DefaultMaxAttempts*3; round++ {
+	for round := range notification.DefaultMaxAttempts * 3 {
 		before := len(fixture.records)
 		if _, err := controller.Sync(context.Background()); err != nil {
 			t.Fatalf("delivery round %d: %v", round+1, err)
@@ -473,12 +517,10 @@ func syncUntilSettled(t *testing.T, controller *notification.Controller, fixture
 // namespace instead of widening the read.
 func TestSync__reads_events_from_the_subscribed_namespaces_only(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer webhook.Close()
-
-	fixture := newDeliveryFixture(now, webhook.URL)
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResponse(http.StatusNoContent, ""), nil
+	})
 	fixture.subscriptions = append(fixture.subscriptions,
 		notification.SubscriptionState{
 			Name: "team",
@@ -498,7 +540,7 @@ func TestSync__reads_events_from_the_subscribed_namespaces_only(t *testing.T) {
 		},
 	)
 	grants := &grantStub{grant: notification.CredentialGrant{
-		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
 	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 
@@ -517,12 +559,10 @@ func TestSync__reads_events_from_the_subscribed_namespaces_only(t *testing.T) {
 // NOTIFY-C-3).
 func TestSync__creates_a_record_when_the_source_names_its_group(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer webhook.Close()
-
-	fixture := newDeliveryFixture(now, webhook.URL)
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResponse(http.StatusNoContent, ""), nil
+	})
 	fixture.subscriptions[0].Spec.Source = notification.ObjectRef{
 		APIGroup:  notification.SourceGroup + "/v1beta1",
 		Kind:      notification.KindApplication,
@@ -533,7 +573,7 @@ func TestSync__creates_a_record_when_the_source_names_its_group(t *testing.T) {
 		Kind: notification.KindApplication, Namespace: "apps", Name: "shop",
 	}
 	grants := &grantStub{grant: notification.CredentialGrant{
-		Secret: deliverySecret, Destination: webhook.URL, ExpiresAt: now.Add(time.Minute),
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
 	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 

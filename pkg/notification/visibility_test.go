@@ -1,35 +1,22 @@
-// Package notifytc6 verifies the read boundary and the retention NOTIFY-C-6
-// declares: a record is read under the visibility of its source, so the Owner
-// and the Member that owns the source read it while a Guest and an unrelated
-// Member are refused with a reason rather than an empty set; a record outlives
-// its deleted source and subscription and is marked so; disabling the component
-// keeps the records and stops new ones; uninstalling keeps them and lists them
-// as residuals (NOTIFY-AC-6, NOTIFY-TC-6).
-package notifytc6
+// The NOTIFY-TC-6 acceptance case, migrated into the product's native unit test
+// package so it counts toward coverage (NOTIFY-AC-6).
+package notification_test
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
+	"github.com/tsic404/kos-notification/internal/harness"
+	"github.com/tsic404/kos-notification/pkg/notification"
+	"github.com/tsic404/kos-sdk/manifest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/tsic404/kos-notification/pkg/notification"
-	"github.com/tsic404/kos-notification/tests/acceptance/harness"
-
-	"github.com/tsic404/kos-sdk/manifest"
 )
 
-const reference = "oci://registry.kos.tsic.top/system/kos-notification:1.0.0"
-
-// TestTC6RecordVisibilityAndRetention reads one source's record as the Owner,
-// as the Members the source names or is owned by, and as a Guest, then deletes
-// the source and the subscription, disables and re-enables the component, and
-// uninstalls it.
-func TestTC6RecordVisibilityAndRetention(t *testing.T) {
+// NOTIFY-TC-6 (migrated into the product's native unit tests).
+func TestRecordRead__applies_owner_member_guest_visibility_and_marks_deleted_sources(t *testing.T) {
 	ctx := context.Background()
+	const reference = "oci://registry.kos.tsic.top/system/kos-notification:1.0.0"
 	createdAt := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
 	now := createdAt.Add(10 * time.Minute)
 
@@ -224,108 +211,8 @@ func TestTC6RecordVisibilityAndRetention(t *testing.T) {
 		t.Fatalf("the deleted subscription produced %d more records: %v", len(records)-1, err)
 	}
 
-	// Disabling the component keeps the records and stops new ones: the class is
-	// no longer served, so a round writes nothing (NOTIFY-C-6, KOSD-C-28).
-	stored := plane.StoredRecords()
-	if err := cluster.Disable(notification.Identifier); err != nil {
-		t.Fatalf("disable the component: %v", err)
-	}
-	if cluster.Serves(notification.KindDeliveryRecord) {
-		t.Fatalf("a disabled component still serves the delivery record class")
-	}
-	report, err := controller.Sync(ctx)
-	if err != nil {
-		t.Fatalf("delivery round while disabled: %v", err)
-	}
-	if after := plane.StoredRecords(); len(after) != len(stored) {
-		t.Fatalf("a disabled component wrote %d more records", len(after)-len(stored))
-	}
-	if !slices.ContainsFunc(report.Problems, func(problem string) bool {
-		return strings.Contains(problem, "not served")
-	}) {
-		t.Errorf("the round reports %v, want the unserved class named", report.Problems)
-	}
-
-	// Re-enabling resumes delivery with the existing records unchanged.
-	if err := cluster.Enable(notification.Identifier); err != nil {
-		t.Fatalf("enable the component: %v", err)
-	}
-	if !cluster.Serves(notification.KindDeliveryRecord) {
-		t.Fatalf("a re-enabled component does not serve the delivery record class")
-	}
-	if _, err := controller.Sync(ctx); err != nil {
-		t.Fatalf("delivery round after enabling: %v", err)
-	}
-	resumed := plane.StoredRecords()
-	if len(resumed) != len(stored)+1 {
-		t.Fatalf("the re-enabled component wrote %d records, want 1", len(resumed)-len(stored))
-	}
-	if !slices.EqualFunc(resumed[:len(stored)], stored, sameRecord) {
-		t.Fatalf("the existing records changed while the component was disabled")
-	}
-
-	// Uninstalling keeps the records and lists every one of them as a residual
-	// (NOTIFY-C-6, KOSD-C-29).
-	for _, record := range resumed {
-		cluster.Seed(notification.KindDeliveryRecord, recordObject(t, record))
-	}
-	residuals, err := cluster.Uninstall(notification.Identifier)
-	if err != nil {
-		t.Fatalf("uninstall the component: %v", err)
-	}
-	if cluster.Serves(notification.KindDeliveryRecord) {
-		t.Fatalf("an uninstalled component still serves the delivery record class")
-	}
-	kept := make([]string, 0, len(residuals))
-	for _, residual := range residuals {
-		if residual.Kind != notification.KindDeliveryRecord {
-			t.Errorf("the residual list carries a %s, want the delivery records", residual.Kind)
-			continue
-		}
-		name, _ := residual.Object["name"].(string)
-		kept = append(kept, name)
-	}
-	wanted := make([]string, 0, len(resumed))
-	for _, record := range resumed {
-		wanted = append(wanted, record.Name)
-	}
-	if !slices.Equal(kept, wanted) {
-		t.Fatalf("the residual list carries %v, want the delivery records %v", kept, wanted)
-	}
-}
-
-// refusalOf reads a refusal and fails the case for any other error, so a read
-// answered with records or with an empty set cannot pass for a refusal.
-func refusalOf(t *testing.T, err error) *notification.Rejection {
-	t.Helper()
-	if err == nil {
-		t.Fatalf("the read was answered without a refusal")
-	}
-	rejection := &notification.Rejection{}
-	if !errors.As(err, &rejection) {
-		t.Fatalf("the read was not refused with a reason: %v", err)
-	}
-	if strings.TrimSpace(rejection.Reason) == "" {
-		t.Fatalf("the refusal carries no reason")
-	}
-	return rejection
-}
-
-// sameRecord reports whether two reads carry the same stored record.
-func sameRecord(left, right notification.Record) bool {
-	return left.Name == right.Name && left.Spec == right.Spec
-}
-
-// recordObject renders one record as the object a residual list carries.
-func recordObject(t *testing.T, record notification.Record) map[string]any {
-	t.Helper()
-	encoded, err := json.Marshal(record)
-	if err != nil {
-		t.Fatalf("encode the record %s: %v", record.Name, err)
-	}
-	object := map[string]any{}
-	if err := json.Unmarshal(encoded, &object); err != nil {
-		t.Fatalf("decode the record %s: %v", record.Name, err)
-	}
-	return object
+	// The component's disable, enable and uninstall behavior (and the residual
+	// list) belongs to kosd (KOSD-C-28, KOSD-C-29) and is checked in the
+	// integration suite; this case stops at the product's read semantics and
+	// the declaration checked above.
 }

@@ -1,10 +1,10 @@
-// Package kosdtc155 verifies the install and uninstall slice KOSD-AC-72 gives
+// Package integration verifies the install and uninstall slice KOSD-AC-72 gives
 // this product: the package is built by the one SDK path, installing it makes
 // its declared contributions appear one-to-one, uninstalling withdraws them and
 // keeps the data its declaration retains, the kernel surface does not change,
 // the kernel's package path accepts the artifact, and a digest mismatch is
 // refused (KOSD-AC-72, KOSD-TC-155).
-package kosdtc155
+package integration
 
 import (
 	"encoding/json"
@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tsic404/kos-notification/internal/harness"
 	"github.com/tsic404/kos-notification/pkg/notification"
-	"github.com/tsic404/kos-notification/tests/acceptance/harness"
 
 	sdk "github.com/tsic404/kos-sdk/extension"
 	"github.com/tsic404/kos-sdk/manifest"

@@ -3,8 +3,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -12,31 +14,46 @@ import (
 )
 
 func main() {
-	out := flag.String("out",
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run packs one artifact and prints its path and digest. It returns the process
+// exit code: 0 for success or a requested help, 2 for an unusable invocation
+// (as the flag package does), and 1 for a packing failure.
+func run(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("kos-notification-pack", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	out := flags.String("out",
 		filepath.Join("dist", notification.Identifier+"-"+notification.Version+".tar.gz"),
 		"package artifact path")
-	controllerImage := flag.String("controller-image", notification.ControllerImage,
+	controllerImage := flags.String("controller-image", notification.ControllerImage,
 		"digest-pinned image the installation runs for the delivery controller; required for a release package")
-	flag.Parse()
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	notification.ControllerImage = *controllerImage
 	if notification.ControllerImage == "" {
-		fmt.Fprintln(os.Stderr, "warning: no --controller-image; the package declares no controller runtime")
+		fmt.Fprintln(stderr, "warning: no --controller-image; the package declares no controller runtime")
 	}
 
 	pkg, archive, err := notification.Artifact()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "pack %s: %v\n", notification.Identifier, err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "pack %s: %v\n", notification.Identifier, err)
+		return 1
 	}
 	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "create %s: %v\n", filepath.Dir(*out), err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "create %s: %v\n", filepath.Dir(*out), err)
+		return 1
 	}
 	if err := os.WriteFile(*out, archive, 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "write %s: %v\n", *out, err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "write %s: %v\n", *out, err)
+		return 1
 	}
-	fmt.Printf("package: %s\n", *out)
-	fmt.Printf("digest: %s\n", pkg.Digest)
+	fmt.Fprintf(stdout, "package: %s\n", *out)
+	fmt.Fprintf(stdout, "digest: %s\n", pkg.Digest)
+	return 0
 }

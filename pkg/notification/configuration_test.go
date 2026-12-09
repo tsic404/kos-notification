@@ -1,45 +1,24 @@
-// Package notifytc3 verifies the configuration surface NOTIFY-C-1 and
-// NOTIFY-C-7 declare: the channel types the create entry lists are the types
-// the write accepts, an unsupported type is rejected with its reason, a
-// subscription's target channel set is readable, and the page's three items
-// carry a source and the right modification entry or read-only reason. Disabling
-// the component withdraws the page and the classes and keeps the records
-// (NOTIFY-AC-3, NOTIFY-TC-3).
-package notifytc3
+// The NOTIFY-TC-3 acceptance case, migrated into the product's native unit test
+// package so it counts toward coverage (NOTIFY-AC-3).
+package notification_test
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/tsic404/kos-notification/internal/harness"
+	"github.com/tsic404/kos-notification/pkg/notification"
+	"github.com/tsic404/kos-sdk/manifest"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/tsic404/kos-notification/pkg/notification"
-	"github.com/tsic404/kos-notification/tests/acceptance/harness"
 )
 
-const (
-	reference      = "oci://registry.kos.tsic.top/system/kos-notification:1.0.0"
-	webhookAddress = "https://hooks.example.test/kos"
-)
-
-// objectRecorder records the extension objects a write path stores.
-type objectRecorder struct {
-	written []notification.Object
-}
-
-// Put records one object write.
-func (r *objectRecorder) Put(_ context.Context, object notification.Object) error {
-	r.written = append(r.written, object)
-	return nil
-}
-
-// TestTC3ConfigurationSurface installs the package and checks the create entry,
-// the write acceptance, the subscription channel set and the page items, then
-// disables the component and reads the page and the classes again.
-func TestTC3ConfigurationSurface(t *testing.T) {
+// NOTIFY-TC-3 (migrated into the product's native unit tests).
+func TestConfigurationSurface__accepts_only_declared_channel_kinds_and_reads_three_items(t *testing.T) {
 	artifact, archive, err := notification.Artifact()
+	const reference = "oci://registry.kos.tsic.top/system/kos-notification:1.0.0"
+	const webhookAddress = "https://hooks.example.test/kos"
 	if err != nil {
 		t.Fatalf("build the package: %v", err)
 	}
@@ -228,85 +207,20 @@ func TestTC3ConfigurationSurface(t *testing.T) {
 		t.Errorf("an item this product does not declare reads as declared")
 	}
 
-	// Disabling the component withdraws the page and the object classes and
-	// keeps the records (KOSD-C-28, NOTIFY-C-3).
-	cluster.Seed(notification.KindDeliveryRecord, map[string]any{
-		"kind": notification.KindDeliveryRecord, "name": "record-1",
-	})
-	if err := cluster.Disable(notification.Identifier); err != nil {
-		t.Fatalf("disable the component: %v", err)
-	}
-	if pages := cluster.Pages(); len(pages) != 0 {
-		t.Fatalf("a disabled component still serves %d pages", len(pages))
-	}
-	if classes := cluster.ObjectClasses(); len(classes) != 0 {
-		t.Fatalf("a disabled component still serves %d object classes", len(classes))
-	}
-	if records := cluster.Objects(notification.KindDeliveryRecord); len(records) != 1 {
-		t.Fatalf("disabling the component kept %d delivery records, want 1", len(records))
-	}
-	if err := cluster.Enable(notification.Identifier); err != nil {
-		t.Fatalf("enable the component: %v", err)
-	}
-	if pages := cluster.Pages(); len(pages) != 1 {
-		t.Fatalf("a re-enabled component serves %d pages, want 1", len(pages))
-	}
-}
-
-// classRoute is the control-plane route of one declared class (KOSD-C-12).
-func classRoute(kind string) string {
-	return "/api/v1/resources/" + kind + "?apiVersion=" + notification.APIGroup + "/" + notification.ObjectVersion
-}
-
-// listedChannelKinds reads the channel type list the configuration schema
-// declares for the create entry.
-func listedChannelKinds(t *testing.T) []string {
-	t.Helper()
-	declared, err := notification.Validated()
+	// The product declares all three classes kept on uninstall. The component's
+	// disable, enable and residual behavior belongs to kosd (KOSD-C-28,
+	// KOSD-C-29) and is checked in the integration suite, not here.
+	declaration, err := cluster.Manifest(notification.Identifier)
 	if err != nil {
-		t.Fatalf("the declaration is invalid: %v", err)
+		t.Fatalf("read the installed declaration: %v", err)
 	}
-	channels, ok := declared.Configuration.Schema["channels"].(map[string]any)
-	if !ok {
-		t.Fatalf("the schema declares no channel structure")
-	}
-	properties, ok := channels["properties"].(map[string]any)
-	if !ok {
-		t.Fatalf("the channel structure declares no properties")
-	}
-	kind, ok := properties["kind"].(map[string]any)
-	if !ok {
-		t.Fatalf("the channel structure declares no kind")
-	}
-	values, ok := kind["enum"].([]any)
-	if !ok {
-		t.Fatalf("the channel kind carries no type list")
-	}
-	kinds := make([]string, 0, len(values))
-	for _, value := range values {
-		text, ok := value.(string)
-		if !ok {
-			t.Fatalf("the channel type list carries a non-string entry")
+	for _, kind := range []string{
+		notification.KindChannel, notification.KindSubscription, notification.KindDeliveryRecord,
+	} {
+		if !slices.ContainsFunc(declaration.Retention, func(entry manifest.Retention) bool {
+			return entry.Resource == kind && entry.Keep
+		}) {
+			t.Errorf("the declaration does not keep %s on uninstall", kind)
 		}
-		kinds = append(kinds, text)
 	}
-	return kinds
-}
-
-// notificationPage reads the installed notification page through the product's
-// own page shape.
-func notificationPage(t *testing.T, pages []map[string]any) notification.Page {
-	t.Helper()
-	if len(pages) != 1 {
-		t.Fatalf("the component serves %d pages, want 1", len(pages))
-	}
-	encoded, err := json.Marshal(pages[0])
-	if err != nil {
-		t.Fatalf("encode the page: %v", err)
-	}
-	page := notification.Page{}
-	if err := json.Unmarshal(encoded, &page); err != nil {
-		t.Fatalf("decode the page: %v", err)
-	}
-	return page
 }
