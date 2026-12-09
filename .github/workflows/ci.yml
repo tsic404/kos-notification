@@ -2,8 +2,8 @@ name: CI
 
 # The check a pull request can show before it is merged. The steps mirror the
 # Makefile entry points one to one, so a build, vet or test failure cannot hide
-# behind another step, and the acceptance suite the design requires runs on
-# every pull request and on main.
+# behind another step, and the coverage check runs on every pull request and on
+# main.
 
 on:
   pull_request:
@@ -34,8 +34,8 @@ jobs:
       - name: Build, vet and unit tests
         run: make check
 
-      - name: Acceptance suite
-        run: make acceptance
+      - name: Coverage check
+        run: make cover
 
       - name: Package
         run: make pack

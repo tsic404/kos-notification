@@ -1,10 +1,4 @@
-// Package harness is a fixture of the kernel's extension state over SDK
-// extension packages. It verifies a package against the digest its component
-// names, activates the declared contributions while the component is installed
-// and enabled, and settles retained data on uninstall (KOSD-C-17, KOSD-C-28,
-// KOSD-C-29). It exists so the product's acceptance cases can exercise its
-// contributions without a cluster; it is not an installation channel.
-package harness
+package notification
 
 import (
 	"fmt"
@@ -44,8 +38,8 @@ type Residual struct {
 	Object    map[string]any `json:"object"`
 }
 
-// New returns an empty cluster.
-func New() *Cluster {
+// NewCluster returns an empty cluster.
+func NewCluster() *Cluster {
 	return &Cluster{
 		components: map[string]*Component{},
 		objects:    map[string][]map[string]any{},
@@ -53,9 +47,9 @@ func New() *Cluster {
 	}
 }
 
-// Install verifies a package against the digest the component names and adds the
-// component as enabled (KOSD-C-17). A digest mismatch rejects the install and
-// leaves the cluster untouched.
+// Install verifies a package against the digest the component names and adds
+// the component as enabled (KOSD-C-17). A digest mismatch rejects the install
+// and leaves the cluster untouched.
 func (c *Cluster) Install(name, reference string, archive []byte, digest string) error {
 	verified, err := packaging.Verify(archive, packaging.Digest(digest))
 	if err != nil {
