@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -227,12 +228,12 @@ func TestRecentEvents__lists_each_namespace_without_a_cluster_read(t *testing.T)
 	if err != nil {
 		t.Fatalf("build the reader: %v", err)
 	}
-	events, err := reader.RecentEvents(context.Background(), []string{"apps", "team-a"})
+	window, err := reader.RecentEvents(context.Background(), []string{"apps", "team-a"})
 	if err != nil {
 		t.Fatalf("read the events: %v", err)
 	}
-	if len(events) != 2 {
-		t.Fatalf("events = %+v, want one per namespace", events)
+	if len(window.Events) != 2 {
+		t.Fatalf("events = %+v, want one per namespace", window.Events)
 	}
 	listed := map[string]bool{}
 	for _, action := range client.Actions() {
@@ -252,10 +253,11 @@ func TestRecentEvents__lists_each_namespace_without_a_cluster_read(t *testing.T)
 	}
 }
 
-// TestRecentEvents__skips_a_namespace_outside_the_read_grant pins the refusal
-// boundary: a namespace the identity may not read is skipped instead of failing
-// the whole round, and no cluster-wide list stands in for it (KOSD-C-118).
-func TestRecentEvents__skips_a_namespace_outside_the_read_grant(t *testing.T) {
+// TestRecentEvents__refuses_only_the_namespace_outside_the_read_grant pins the
+// attribution: a namespace the identity may not read is reported for that
+// namespace while the events read from the granted namespace are kept, and a
+// failure that is not a refusal still fails the round (KOSD-C-64, KOSD-C-118).
+func TestRecentEvents__refuses_only_the_namespace_outside_the_read_grant(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{EventResource: "EventList"},
@@ -272,12 +274,33 @@ func TestRecentEvents__skips_a_namespace_outside_the_read_grant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build the reader: %v", err)
 	}
-	events, err := reader.RecentEvents(context.Background(), []string{"apps", "other"})
+	window, err := reader.RecentEvents(context.Background(), []string{"apps", "other"})
 	if err != nil {
-		t.Fatalf("one refused namespace stopped the round: %v", err)
+		t.Fatalf("a refused namespace failed the granted read: %v", err)
 	}
-	if len(events) != 1 || events[0].Name != "apps/shop.1" {
-		t.Fatalf("events = %+v, want the authorized namespace's event", events)
+	if len(window.Events) != 1 || window.Events[0].Source.Namespace != "apps" {
+		t.Fatalf("events = %+v, want the granted namespace's event", window.Events)
+	}
+	if len(window.Refused) != 1 || window.Refused[0].Namespace != "other" ||
+		!strings.Contains(window.Refused[0].Reason, "outside the read grant") {
+		t.Fatalf("refusals = %+v, want the refused namespace and its reason", window.Refused)
+	}
+
+	// A failure that is not a refusal is not attributable to one namespace, so
+	// it fails the round instead of reading as an empty window.
+	broken := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{EventResource: "EventList"},
+	)
+	broken.PrependReactor("list", "events", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server is unreachable")
+	})
+	brokenReader, err := NewDynamicReader(broken, nil)
+	if err != nil {
+		t.Fatalf("build the reader: %v", err)
+	}
+	if _, err := brokenReader.RecentEvents(context.Background(), []string{"apps"}); err == nil {
+		t.Fatal("an unreadable namespace reported a completed event read")
 	}
 }
 

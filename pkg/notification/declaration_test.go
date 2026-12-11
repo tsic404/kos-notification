@@ -61,13 +61,18 @@ func TestManifestUsesTheFrameworkFieldSet(t *testing.T) {
 	}
 
 	// The declared writers are per contribution: channels and subscriptions are
-	// the Owner's, and the record class names no user writer (KOSD-C-59,
-	// NOTIFY-C-1, NOTIFY-C-3).
+	// the Owner's, and the record class carries the declared empty set, so no
+	// session role writes it. Omission would be a different declaration and
+	// would fall to C-59's Owner default (KOSD-C-18, KOSD-C-59, NOTIFY-C-1,
+	// NOTIFY-C-3; ADR-039).
 	writers := map[string][]manifest.Role{}
+	declaredWriters := map[string]bool{}
 	for _, permission := range checked.Permissions {
-		if len(permission.ObjectWriters) > 0 {
-			writers[permission.Contribution] = permission.ObjectWriters
+		if permission.ObjectWriters == nil {
+			continue
 		}
+		writers[permission.Contribution] = permission.ObjectWriters
+		declaredWriters[permission.Contribution] = true
 	}
 	if !slices.Equal(writers[KindChannel], []manifest.Role{manifest.RoleOwner}) {
 		t.Errorf("the channel writers are %v", writers[KindChannel])
@@ -75,8 +80,11 @@ func TestManifestUsesTheFrameworkFieldSet(t *testing.T) {
 	if !slices.Equal(writers[KindSubscription], []manifest.Role{manifest.RoleOwner}) {
 		t.Errorf("the subscription writers are %v", writers[KindSubscription])
 	}
-	if declared, named := writers[KindDeliveryRecord]; named {
-		t.Errorf("the delivery record names the user writers %v; no user role may write it", declared)
+	if !declaredWriters[KindDeliveryRecord] {
+		t.Errorf("the delivery record omits its writer set; C-59's default would let the global Owner write it")
+	}
+	if named := writers[KindDeliveryRecord]; len(named) != 0 {
+		t.Errorf("the delivery record names the user writers %v; no user role may write it", named)
 	}
 
 	// The controller reads the core event stream and the extension's own
@@ -154,6 +162,31 @@ func TestManifestUsesTheFrameworkFieldSet(t *testing.T) {
 	}
 	if len(checked.Contributions.Pages) != 1 {
 		t.Errorf("the declaration names %d pages, want 1", len(checked.Contributions.Pages))
+	}
+}
+
+// TestDeliveryReadScope__declares_the_application_kind_its_state_trigger_reads
+// pins the state trigger's read grant: the delivery controller reads the
+// kernel's Application class for the observed conditions that trigger a
+// delivery, and an undeclared class is granted nothing, so the release
+// declaration must name it exactly (KOSD-C-118, NOTIFY-C-2).
+func TestDeliveryReadScope__declares_the_application_kind_its_state_trigger_reads(t *testing.T) {
+	checked, err := Validated()
+	if err != nil {
+		t.Fatalf("validate the declaration: %v", err)
+	}
+	var delivery *manifest.ExtensionPermission
+	for index := range checked.Permissions {
+		if checked.Permissions[index].Contribution == ControllerDelivery {
+			delivery = &checked.Permissions[index]
+		}
+	}
+	if delivery == nil {
+		t.Fatalf("the delivery controller declares no read scope")
+	}
+	wanted := extension.GroupKind{Group: SourceGroup, Kind: KindApplication}
+	if !slices.Contains(delivery.ReadScope.Kinds, wanted) {
+		t.Fatalf("the delivery controller does not declare reading %+v", wanted)
 	}
 }
 

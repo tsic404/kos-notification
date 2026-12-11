@@ -205,9 +205,16 @@ func controller() map[string]any {
 
 // permissions declares what the contributions read and which session roles may
 // write the extension's objects (KOSD-C-18, KOSD-C-59). The writer vocabulary is
-// session roles only, so the record class names none and the product keeps
-// refusing every user role in its own write path (NOTIFY-C-3). The controller
-// reads the core event group, named by the empty string (KOSD-C-64, NOTIFY-C-2).
+// session roles only: channels and subscriptions are the Owner's, and the
+// record class declares the empty set. A present, empty set names no session
+// role, so C-59's Owner default does not apply and only the delivery controller
+// writes records (NOTIFY-C-3, ADR-039). The controller
+// reads the core event group, named by the empty string (KOSD-C-64, NOTIFY-C-2),
+// and the kernel's Application class, whose observed conditions are the state
+// changes that trigger a delivery (NOTIFY-C-2). Every class the controller reads
+// is declared here: an undeclared class is granted nothing, so a source state
+// read missing from this list could never be authorized in any namespace
+// (KOSD-C-118).
 func permissions() []manifest.ExtensionPermission {
 	return []manifest.ExtensionPermission{
 		{
@@ -219,11 +226,17 @@ func permissions() []manifest.ExtensionPermission {
 					{Group: APIGroup, Kind: KindSubscription},
 					{Group: APIGroup, Kind: KindDeliveryRecord},
 					{Kind: CoreKindEvent},
+					{Group: SourceGroup, Kind: KindApplication},
 				},
 			},
 		},
 		{Contribution: KindChannel, ObjectWriters: []manifest.Role{manifest.RoleOwner}},
 		{Contribution: KindSubscription, ObjectWriters: []manifest.Role{manifest.RoleOwner}},
+		// The record class is the controller's alone: the set is present and
+		// empty, so no session role writes it and C-59's Owner default does not
+		// apply. Omitting the set would make the global Owner its writer
+		// (NOTIFY-C-3, ADR-039).
+		{Contribution: KindDeliveryRecord, ObjectWriters: []manifest.Role{}},
 	}
 }
 
