@@ -63,10 +63,11 @@ func TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_ev
 
 	// The desktop notification center reads the run kernel's recent events; a
 	// delivery attempt must not enter that stream (NOTIFY-AC-7, DASH-C-79).
-	eventsBefore, err := controlPlane.RecentEvents(ctx, []string{"apps"})
+	windowBefore, err := controlPlane.RecentEvents(ctx, []string{"apps"})
 	if err != nil {
 		t.Fatalf("read the recent events: %v", err)
 	}
+	eventsBefore := windowBefore.Events
 
 	controller := controlPlane.ControllerWithSender(now, sends)
 	first, err := controller.Sync(ctx)
@@ -271,10 +272,11 @@ func TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_ev
 	// The delivery rounds added no event to the fixture's event stream: the
 	// product declares no event writer, and the desktop center that reads the
 	// stream is kos-dashboard's acceptance (DASH-C-79).
-	eventsAfter, err := controlPlane.RecentEvents(ctx, []string{"apps"})
+	windowAfter, err := controlPlane.RecentEvents(ctx, []string{"apps"})
 	if err != nil {
 		t.Fatalf("read the recent events after the rounds: %v", err)
 	}
+	eventsAfter := windowAfter.Events
 	if !slices.Equal(eventsBefore, eventsAfter) {
 		t.Fatalf("the delivery rounds changed the stream the notification center reads: %d events before, %d after",
 			len(eventsBefore), len(eventsAfter))

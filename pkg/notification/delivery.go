@@ -80,6 +80,11 @@ type Controller struct {
 	Now func() time.Time
 	// Log records a failed attempt without the credential; nil discards it.
 	Log *slog.Logger
+	// ActiveSince is when the current backend activation began observing the
+	// kernel's events. An event last seen before it belongs to an observation
+	// set this activation never held, so it is not replayed after a fault
+	// (KOSD-C-79, NOTIFY-C-9). Zero leaves the bound off.
+	ActiveSince time.Time
 }
 
 // Report is what one delivery round produced. A round makes at most one attempt
@@ -115,16 +120,38 @@ func (c *Controller) Sync(ctx context.Context) (Report, error) {
 	if err != nil {
 		return report, fmt.Errorf("list the subscriptions: %w", err)
 	}
-	events, err := c.Events.RecentEvents(ctx, eventNamespaces(subscriptions))
+	window, err := c.Events.RecentEvents(ctx, eventNamespaces(subscriptions))
 	if err != nil {
 		return report, fmt.Errorf("read the recent events: %w", err)
 	}
+	refused := make(map[string]string, len(window.Refused))
+	for _, refusal := range window.Refused {
+		refused[refusal.Namespace] = refusal.Reason
+	}
 	now := c.now()
-	window := now.Add(-EventWindow)
+	windowStart := now.Add(-EventWindow)
 	for _, subscription := range subscriptions {
-		c.syncSubscription(ctx, subscription, events, window, now, &report)
+		c.syncSubscription(ctx, subscription, window.Events, refused, windowStart, now, c.ActiveSince, &report)
 	}
 	return report, nil
+}
+
+// Activate starts a new observation set at the controller's clock. The backend
+// calls it when it becomes ready and when the kernel resumes probing after a
+// gap, so changes produced while the backend was unobserved are not replayed
+// (KOSD-C-79, NOTIFY-C-9).
+func (c *Controller) Activate() {
+	c.ActivateAt(c.now())
+}
+
+// ActivateAt advances the observation start to the kernel's dispatch boundary,
+// or leaves it alone when the supplied instant is older. A restarted backend
+// therefore keeps its own later readiness boundary until the kernel reports a
+// newer dispatch interval (KOSD-C-79, KOSD-C-110).
+func (c *Controller) ActivateAt(at time.Time) {
+	if c.ActiveSince.IsZero() || at.After(c.ActiveSince) {
+		c.ActiveSince = at
+	}
 }
 
 // eventNamespaces collects the namespaces the round must read the event window
@@ -172,7 +199,7 @@ func (c *Controller) validate() error {
 // syncSubscription advances every delivery one subscription owes. Its channels
 // are independent: a channel this round cannot read is reported and the others
 // continue (NOTIFY-C-4).
-func (c *Controller) syncSubscription(ctx context.Context, subscription SubscriptionState, events []Event, window, now time.Time, report *Report) {
+func (c *Controller) syncSubscription(ctx context.Context, subscription SubscriptionState, events []Event, refused map[string]string, window, now, activeSince time.Time, report *Report) {
 	if subscription.CreatedAt.IsZero() {
 		// Without the moment the subscription was established nothing can be
 		// shown to have happened after it, so nothing is delivered rather than
@@ -180,7 +207,18 @@ func (c *Controller) syncSubscription(ctx context.Context, subscription Subscrip
 		report.Problems = append(report.Problems,
 			fmt.Sprintf("订阅 %s 没有建立时间，事件与状态变化不投递", subscription.Name))
 	}
-	triggers := matchedEventTriggers(subscription, events, window, now)
+	// A namespace outside the read grant is not an empty event window: the
+	// refusal is reported against the subscription that names it, and the
+	// subscription's deliveries continue from the source state (KOSD-C-64,
+	// KOSD-C-118). The other subscriptions keep the events this round read.
+	var triggers []Trigger
+	if reason, denied := refused[subscription.Spec.Source.Namespace]; denied {
+		report.Problems = append(report.Problems,
+			fmt.Sprintf("订阅 %s 的来源命名空间 %s 未获事件读取授权，本轮不匹配事件：%s",
+				subscription.Name, subscription.Spec.Source.Namespace, reason))
+	} else {
+		triggers = matchedEventTriggers(subscription, events, window, now, activeSince)
+	}
 	if trigger, ok := c.stateTrigger(ctx, subscription, report); ok {
 		triggers = append(triggers, trigger)
 	}
@@ -206,8 +244,9 @@ func (c *Controller) syncSubscription(ctx context.Context, subscription Subscrip
 // matchedEventTriggers returns the events of the window that the subscription
 // matches. An event before the subscription was established is not delivered,
 // so nothing is backfilled (NOTIFY-C-2); an event outside the window is not
-// read at all (KOSD-C-64).
-func matchedEventTriggers(subscription SubscriptionState, events []Event, window, now time.Time) []Trigger {
+// read at all (KOSD-C-64). An event from before this activation is marked so
+// advance can tell a never-accepted event from an accepted retry (KOSD-C-79).
+func matchedEventTriggers(subscription SubscriptionState, events []Event, window, now, activeSince time.Time) []Trigger {
 	triggers := []Trigger{}
 	for _, event := range events {
 		if event.Name == "" {
@@ -216,6 +255,7 @@ func matchedEventTriggers(subscription SubscriptionState, events []Event, window
 		if event.LastSeen.Before(window) || event.LastSeen.After(now) {
 			continue
 		}
+		beforeActivation := !activeSince.IsZero() && event.LastSeen.Before(activeSince)
 		if subscription.CreatedAt.IsZero() || event.LastSeen.Before(subscription.CreatedAt) {
 			continue
 		}
@@ -226,12 +266,13 @@ func matchedEventTriggers(subscription SubscriptionState, events []Event, window
 			continue
 		}
 		triggers = append(triggers, Trigger{
-			Kind:         TriggerKindEvent,
-			Subscription: subscription.Name,
-			Source:       event.Source,
-			Key:          event.Name,
-			Reason:       event.Reason,
-			At:           event.LastSeen,
+			Kind:             TriggerKindEvent,
+			Subscription:     subscription.Name,
+			Source:           event.Source,
+			Key:              event.Name,
+			Reason:           event.Reason,
+			At:               event.LastSeen,
+			BeforeActivation: beforeActivation,
 		})
 	}
 	return triggers
@@ -297,6 +338,11 @@ func (c *Controller) advance(ctx context.Context, channel Channel, trigger Trigg
 		return
 	}
 	attempt, delivered := deliveryProgress(trigger, records)
+	if trigger.BeforeActivation && attempt == 0 && !delivered {
+		// The activation never observed this event and no attempt was accepted
+		// before the gap, so it is not backfilled (KOSD-C-79, NOTIFY-C-9).
+		return
+	}
 	if delivered || attempt >= c.maxAttempts() {
 		report.Settled++
 		return

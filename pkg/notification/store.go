@@ -78,15 +78,38 @@ type ChannelReader interface {
 	Channel(ctx context.Context, name string) (Channel, bool, error)
 }
 
+// EventRefusal names one namespace whose event window a round could not read
+// because the backend's identity holds no read grant there (KOSD-C-118). The
+// refusal belongs to the sources that name that namespace: it must not turn the
+// namespace into an empty window, and it must not withhold what the same round
+// read from the namespaces it may read (KOSD-C-64, NOTIFY-C-4).
+type EventRefusal struct {
+	// Namespace is the namespace the API refused.
+	Namespace string
+	// Reason is the API's refusal, readable to an operator.
+	Reason string
+}
+
+// EventRead is one round's event read: the events read from the namespaces the
+// identity may read, and the namespaces the API refused. A refusal is reported
+// apart from an empty read, because KOSD-C-64 forbids showing an unavailable
+// read as an empty result.
+type EventRead struct {
+	Events  []Event
+	Refused []EventRefusal
+}
+
 // EventSource reads the run kernel's events in the namespaces the round needs.
 // The event stream is a namespaced resource and the backend's read grant is per
 // approved namespace, never cluster-wide, so the caller names the namespaces it
 // must match instead of asking for one cluster-wide list (KOSD-C-118). The
 // kernel's own read is windowed to the hour that ends at the read (KOSD-C-64);
 // the controller applies the window again so an adapter that returns more
-// cannot cause a backfill (NOTIFY-C-2).
+// cannot cause a backfill (NOTIFY-C-2). A namespace the identity may not read
+// is reported as a refusal for that namespace alone; any other failure is the
+// round's failure and is returned as an error.
 type EventSource interface {
-	RecentEvents(ctx context.Context, namespaces []string) ([]Event, error)
+	RecentEvents(ctx context.Context, namespaces []string) (EventRead, error)
 }
 
 // ObjectStateReader reads the observed state of one source object
