@@ -39,6 +39,9 @@ type deliveryFixture struct {
 	// source for, so a test can assert the read was scoped rather than
 	// cluster-wide (KOSD-C-118).
 	eventNamespaces []string
+	// refusals names the namespaces whose event read the API refuses, so a test
+	// can pin what one source outside the read grant does to the round.
+	refusals map[string]string
 }
 
 // newDeliveryFixture returns one established subscription to a webhook.
@@ -78,16 +81,24 @@ func (f *deliveryFixture) Channel(_ context.Context, name string) (notification.
 	return channel, found, nil
 }
 
-// RecentEvents reads the event window for the namespaces the round named.
-func (f *deliveryFixture) RecentEvents(_ context.Context, namespaces []string) ([]notification.Event, error) {
+// RecentEvents reads the event window for the namespaces the round named. A
+// namespace in refusals is reported as refused for that namespace alone, the
+// way the native adapter reports the API's answer (KOSD-C-118).
+func (f *deliveryFixture) RecentEvents(_ context.Context, namespaces []string) (notification.EventRead, error) {
 	f.eventNamespaces = append([]string(nil), namespaces...)
-	events := []notification.Event{}
-	for _, event := range f.events {
-		if slices.Contains(namespaces, event.Source.Namespace) {
-			events = append(events, event)
+	window := notification.EventRead{Events: []notification.Event{}}
+	for _, namespace := range namespaces {
+		if reason, refused := f.refusals[namespace]; refused {
+			window.Refused = append(window.Refused, notification.EventRefusal{Namespace: namespace, Reason: reason})
+			continue
+		}
+		for _, event := range f.events {
+			if event.Source.Namespace == namespace {
+				window.Events = append(window.Events, event)
+			}
 		}
 	}
-	return events, nil
+	return window, nil
 }
 
 // ObjectState reads one source's observed state.
@@ -592,5 +603,106 @@ func TestSync__creates_a_record_when_the_source_names_its_group(t *testing.T) {
 	}
 	if result := fixture.records[0].Spec.Result; result != notification.ResultDelivered {
 		t.Fatalf("the record reads %q, want a delivered attempt", result)
+	}
+}
+
+// TestSync__delivers_the_granted_sources_when_one_namespace_is_refused pins the
+// mixed grant: a namespace outside the read grant is reported against its own
+// subscription, while the granted subscriptions still deliver and record. One
+// source outside the grant therefore cannot silence the approved ones, and the
+// refusal is not read as an empty window (NOTIFY-C-4, KOSD-C-64, KOSD-C-118).
+func TestSync__delivers_the_granted_sources_when_one_namespace_is_refused(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	sends := 0
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		sends++
+		return httpResponse(http.StatusNoContent, ""), nil
+	})
+	grantedSource := notification.ObjectRef{Kind: notification.KindApplication, Namespace: "apps", Name: "shop"}
+	offsiteSource := notification.ObjectRef{Kind: notification.KindApplication, Namespace: "other", Name: "shop"}
+	fixture.subscriptions = append(fixture.subscriptions, notification.SubscriptionState{
+		Name: "offsite",
+		Spec: notification.SubscriptionSpec{
+			Source: offsiteSource, Reasons: []string{"Failed"}, Channels: []string{"hooks"},
+		},
+		CreatedAt: now.Add(-time.Hour),
+	})
+	fixture.events = append(fixture.events, notification.Event{
+		Name: "shop.offsite", Source: offsiteSource, Reason: "Failed", LastSeen: now.Add(-time.Minute),
+	})
+	fixture.refusals = map[string]string{"other": "events in other is forbidden: no read grant"}
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
+	}}
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+
+	report, err := controller.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("a refused namespace failed the whole round: %v", err)
+	}
+	if sends != 1 {
+		t.Fatalf("the round sent %d messages, want the granted source's one", sends)
+	}
+	if len(fixture.records) != 1 {
+		t.Fatalf("the round wrote %d records %+v, want the granted source's one", len(fixture.records), fixture.records)
+	}
+	record := fixture.records[0]
+	if record.Spec.Source != grantedSource {
+		t.Fatalf("the record is about %+v, want the granted source %+v", record.Spec.Source, grantedSource)
+	}
+	if result := record.Spec.Result; result != notification.ResultDelivered {
+		t.Fatalf("the record reads %q, want a delivered attempt", result)
+	}
+	wantProblem := "订阅 offsite 的来源命名空间 other 未获事件读取授权"
+	if len(report.Problems) != 1 || !strings.Contains(report.Problems[0], wantProblem) ||
+		!strings.Contains(report.Problems[0], fixture.refusals["other"]) {
+		t.Fatalf("the round reports %v, want the refused namespace and its reason", report.Problems)
+	}
+}
+
+// TestReconcile__answers_204_and_logs_a_refused_namespace pins the two
+// observation paths: a namespace outside the read grant is readable in the
+// backend's round log and does not turn the round into a retryable 503 that
+// would withhold the granted deliveries, while a round-level failure still
+// answers 503 (KOSD-C-109, KOSD-C-64, NOTIFY-C-4).
+func TestReconcile__answers_204_and_logs_a_refused_namespace(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResponse(http.StatusNoContent, ""), nil
+	})
+	fixture.subscriptions = append(fixture.subscriptions, notification.SubscriptionState{
+		Name: "offsite",
+		Spec: notification.SubscriptionSpec{
+			Source:   notification.ObjectRef{Kind: notification.KindApplication, Namespace: "other", Name: "shop"},
+			Channels: []string{"hooks"},
+		},
+		CreatedAt: now.Add(-time.Hour),
+	})
+	fixture.refusals = map[string]string{"other": "events in other is forbidden: no read grant"}
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
+	}}
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	var logged bytes.Buffer
+	server := newBareServer(controller)
+	server.log = slog.New(slog.NewTextHandler(&logged, nil))
+	server.ready.Store(true)
+
+	response := postReconcile(t, server, ReconcileRequest{
+		Group: "", Resource: "events", Namespace: "other", Name: "shop.offsite",
+	})
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("the refused namespace answered %d, want 204 for the completed round: %s",
+			response.Code, response.Body.String())
+	}
+	if len(fixture.records) != 1 {
+		t.Fatalf("the round wrote %d records, want the granted source's one", len(fixture.records))
+	}
+	for _, wanted := range []string{"other", "未获事件读取授权", fixture.refusals["other"]} {
+		if !strings.Contains(logged.String(), wanted) {
+			t.Fatalf("the round log %q does not carry %q", logged.String(), wanted)
+		}
 	}
 }

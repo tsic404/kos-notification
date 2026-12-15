@@ -85,6 +85,19 @@ func (c *ControlPlane) AddChannel(name string, spec notification.ChannelSpec, cr
 	c.secrets[name] = credential
 }
 
+// AddNativeChannel configures one channel together with the native identity a
+// credential request names (NOTIFY-C-10): the immutable uid and the
+// configuration version the control plane issued it under. It is the store the
+// product's object write path calls after it admits an Owner write.
+func (c *ControlPlane) AddNativeChannel(name string, spec notification.ChannelSpec, uid, configVersion string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	channel := notification.ProjectChannel(name, spec, false)
+	channel.UID = uid
+	channel.ConfigVersion = configVersion
+	c.channels[name] = channel
+}
+
 // AddSubscription establishes one subscription.
 func (c *ControlPlane) AddSubscription(name string, spec notification.SubscriptionSpec, createdAt time.Time) {
 	c.mutex.Lock()
@@ -180,16 +193,16 @@ func (c *ControlPlane) Channel(_ context.Context, name string) (notification.Cha
 // RecentEvents returns the run kernel's recent events for the namespaces the
 // round named, the way a per-namespace read authorization serves them
 // (KOSD-C-118).
-func (c *ControlPlane) RecentEvents(_ context.Context, namespaces []string) ([]notification.Event, error) {
+func (c *ControlPlane) RecentEvents(_ context.Context, namespaces []string) (notification.EventRead, error) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	events := []notification.Event{}
+	window := notification.EventRead{Events: []notification.Event{}}
 	for _, event := range c.events {
 		if slices.Contains(namespaces, event.Source.Namespace) {
-			events = append(events, event)
+			window.Events = append(window.Events, event)
 		}
 	}
-	return events, nil
+	return window, nil
 }
 
 // ObjectState reads one source object's observed state.

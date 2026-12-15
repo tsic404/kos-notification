@@ -36,6 +36,11 @@ const (
 // DefaultAddress is the private HTTPS service's default port (KOSD-C-109).
 const DefaultAddress = ":8443"
 
+// DispatchSinceHeader is the kernel's dispatch boundary for the current
+// activation (KOSD-C-110, KOSD-C-111). The backend uses it as its observation
+// start; it never infers a dispatch stop from probe silence.
+const DispatchSinceHeader = "X-KOS-Dispatch-Since"
+
 // ReconcileRequest is the trigger body KOSD-C-109 fixes: the object identity
 // only, with the core group and cluster scope as empty strings.
 type ReconcileRequest struct {
@@ -60,6 +65,8 @@ type ServerConfig struct {
 	TLSKey  string
 	// ClientCA is the CA that signs the control plane's client certificate.
 	ClientCA string
+	// Now supplies the server clock; nil uses time.Now.
+	Now func() time.Time
 }
 
 // Server is the private reconcile endpoint. It holds the round serialization,
@@ -70,6 +77,7 @@ type Server struct {
 	tlsConfig *tls.Config
 	rounder   RoundRunner
 	log       *slog.Logger
+	now       func() time.Time
 
 	ready    atomic.Bool
 	stopping atomic.Bool
@@ -92,11 +100,16 @@ func NewServer(cfg ServerConfig, rounder RoundRunner, logger *slog.Logger) (*Ser
 	if err != nil {
 		return nil, err
 	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	server := &Server{
 		address:   address,
 		tlsConfig: tlsConfig,
 		rounder:   rounder,
 		log:       loggerOf(logger),
+		now:       now,
 	}
 	server.handler = server.routes()
 	return server, nil
@@ -176,6 +189,7 @@ func (s *Server) Run(ctx context.Context) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.ready.Store(true)
+	s.activateAt(s.clock())
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- httpServer.ServeTLS(listener, "", "")
@@ -232,8 +246,29 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// activateAt starts a new observation set in the round runner.
+func (s *Server) activateAt(at time.Time) {
+	if activator, ok := s.rounder.(interface{ ActivateAt(time.Time) }); ok {
+		activator.ActivateAt(at)
+	}
+}
+
+// clock returns the server clock, or the wall clock when none was injected.
+func (s *Server) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
 // handleReconcile accepts one trigger, rejects an out-of-scope target, and runs
-// one round serially (KOSD-C-109).
+// one round serially (KOSD-C-109). A round that could not complete answers 503,
+// which the kernel treats as a retryable failure and does not read as a
+// condition: the component's availability comes from its readiness and its
+// permission registration, not from this body (KOSD-C-107, KOSD-C-110). A
+// source outside the read grant is not a round failure — its refusal is logged
+// against that source and the granted sources still deliver in the same 204
+// round (KOSD-C-64, KOSD-C-118).
 func (s *Server) handleReconcile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeFailure(w, http.StatusMethodNotAllowed, CodeReconcileMethod, "调和触发只接受 POST")
@@ -259,8 +294,26 @@ func (s *Server) handleReconcile(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusServiceUnavailable, CodeReconcileUnavailable, "后端正在停止")
 		return
 	}
-	if _, err := s.rounder.Sync(r.Context()); err != nil {
+	if raw := r.Header.Get(DispatchSinceHeader); raw != "" {
+		at, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			writeFailure(w, http.StatusBadRequest, CodeReconcileInvalid, "调和触发的派发边界无法读取")
+			return
+		}
+		s.activateAt(at)
+	}
+	report, err := s.rounder.Sync(r.Context())
+	// A source outside the read grant is in Problems and logged below; it does
+	// not turn the completed round into a retryable failure (KOSD-C-64,
+	// NOTIFY-C-4).
+	for _, problem := range report.Problems {
+		s.log.Warn("notification delivery round problem", "problem", problem)
+	}
+	if err != nil {
 		s.log.Warn("notification delivery round failed", "error", err)
+		// A round that failed as a whole cannot be attributed to one source, so
+		// it is retried rather than reported as an empty window; its cause stays
+		// in the log above, because the kernel discards this body (KOSD-C-109).
 		writeFailure(w, http.StatusServiceUnavailable, CodeReconcileUnavailable, "投递轮次未完成，可以重试")
 		return
 	}

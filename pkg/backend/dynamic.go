@@ -97,38 +97,46 @@ func (d *DynamicReader) Channel(ctx context.Context, name string) (notification.
 // (KOSD-C-64). The backend's read grant is per approved namespace and carries
 // no cluster-wide list, so the adapter asks only for the namespaces the round
 // named and never falls back to listing the whole cluster (KOSD-C-118). A
-// namespace outside that grant is refused by the API; the refusal is skipped
-// here because the subscription's own state read reports the missing
-// authorization, and a single unapproved namespace must not stop the others.
-func (d *DynamicReader) RecentEvents(ctx context.Context, namespaces []string) ([]notification.Event, error) {
-	events := make([]notification.Event, 0)
+// namespace outside that grant is refused by the API, and the refusal is
+// reported for that namespace alone: the events this round read elsewhere are
+// kept, so one source outside the grant cannot stop the deliveries of the
+// sources inside it (NOTIFY-C-4), and the refused namespace is not read as an
+// empty window (KOSD-C-64). A failure that is not a refusal is the round's
+// failure: it cannot be attributed to one namespace and must not look like a
+// completed read.
+func (d *DynamicReader) RecentEvents(ctx context.Context, namespaces []string) (notification.EventRead, error) {
+	window := notification.EventRead{Events: make([]notification.Event, 0)}
 	seen := make(map[string]bool)
 	for _, namespace := range namespaces {
 		list, err := d.Client.Resource(EventResource).Namespace(namespace).List(ctx, metav1.ListOptions{})
-		if apierrors.IsForbidden(err) {
-			continue
-		}
 		if err != nil {
-			return nil, fmt.Errorf("list events in %s: %w", namespace, err)
+			if apierrors.IsForbidden(err) {
+				window.Refused = append(window.Refused, notification.EventRefusal{
+					Namespace: namespace,
+					Reason:    err.Error(),
+				})
+				continue
+			}
+			return notification.EventRead{}, fmt.Errorf("list events in %s: %w", namespace, err)
 		}
 		for index := range list.Items {
 			event, ok, err := eventOf(&list.Items[index])
 			if err != nil {
-				return nil, err
+				return notification.EventRead{}, err
 			}
 			if ok && !seen[event.Name] {
 				seen[event.Name] = true
-				events = append(events, event)
+				window.Events = append(window.Events, event)
 			}
 		}
 	}
-	sort.Slice(events, func(left, right int) bool {
-		if !events[left].LastSeen.Equal(events[right].LastSeen) {
-			return events[left].LastSeen.Before(events[right].LastSeen)
+	sort.Slice(window.Events, func(left, right int) bool {
+		if !window.Events[left].LastSeen.Equal(window.Events[right].LastSeen) {
+			return window.Events[left].LastSeen.Before(window.Events[right].LastSeen)
 		}
-		return events[left].Name < events[right].Name
+		return window.Events[left].Name < window.Events[right].Name
 	})
-	return events, nil
+	return window, nil
 }
 
 // ObjectState reads the observed conditions of one source object

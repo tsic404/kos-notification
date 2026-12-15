@@ -39,6 +39,11 @@ type Trigger struct {
 	Reason string
 	// At is the moment the trigger happened.
 	At time.Time
+	// BeforeActivation marks an event last seen before this backend activation.
+	// It is delivered only when records already show an accepted attempt; an
+	// event this activation never observed is not backfilled (KOSD-C-79,
+	// NOTIFY-C-9).
+	BeforeActivation bool
 }
 
 // recordPrefix is the name prefix every attempt record of one delivery carries.

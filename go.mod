@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/tsic404/kos-sdk v0.0.0-20261207165727-8f3495d421be
-	github.com/tsic404/kosd v0.0.0-20261207054437-4f3186378cb7
+	github.com/tsic404/kosd v0.0.0-20261211054051-ba48e6bf934b
 	k8s.io/apimachinery v0.37.2
 	k8s.io/client-go v0.37.2
 )
