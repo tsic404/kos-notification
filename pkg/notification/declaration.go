@@ -187,11 +187,12 @@ func controller() map[string]any {
 		"manages": []any{map[string]any{"group": APIGroup, "kind": KindDeliveryRecord}},
 		"scope":   map[string]any{"groups": []any{APIGroup}},
 		// Channel and subscription changes start a round; writes to the managed
-		// delivery record already trigger through manages (KOSD-C-79). New
-		// kernel events do not start a round yet: core Event is outside
-		// KOSD-C-78's observation vocabulary and the kernel has no core-event
-		// sweep, so event-triggered delivery is an open handoff that needs a
-		// kernel/design decision (owner: Vulcan).
+		// delivery record already trigger through manages (KOSD-C-79). KOSD-C-78
+		// also admits the core observation class {"group":"","kind":"Event"},
+		// but the shipped kos-sdk checkObserves still rejects an empty group, so
+		// naming it here would make the package declaration invalid; the core
+		// observation is blocked on that upstream change and reported on the
+		// development issue.
 		"observes": []any{
 			map[string]any{"group": APIGroup, "kind": KindChannel},
 			map[string]any{"group": APIGroup, "kind": KindSubscription},
@@ -248,18 +249,26 @@ func retention() []manifest.Retention {
 }
 
 // configSchema is the configuration structure the create and edit entries
-// render (KOSD-C-18): the channel type list the write accepts and the
+// render (KOSD-C-18): the closed webhook channel schema of NOTIFY-C-1 and the
 // subscription shape. The credential carries the sensitive marker and is
 // write-only, because no read returns it (KOSD-C-14).
 func configSchema() map[string]any {
 	return map[string]any{
 		"channels": map[string]any{
-			"type":     "object",
-			"required": []any{"kind", "endpoint"},
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []any{"type", "configuration"},
 			"properties": map[string]any{
-				"kind":       map[string]any{"type": "string", "enum": stringsRecord(SupportedChannelKinds())},
-				"endpoint":   map[string]any{"type": "string"},
-				"credential": map[string]any{"type": "string", "sensitive": true, "writeOnly": true},
+				"type": map[string]any{"type": "string", "enum": stringsRecord(SupportedChannelTypes())},
+				"configuration": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []any{"endpoint"},
+					"properties": map[string]any{
+						"endpoint":    map[string]any{"type": "string", "minLength": 1, "maxLength": 2048},
+						"bearerToken": map[string]any{"type": []any{"string", "null"}, "sensitive": true, "writeOnly": true},
+					},
+				},
 			},
 		},
 		"subscriptions": map[string]any{
@@ -277,7 +286,7 @@ func configSchema() map[string]any {
 					},
 				},
 				"reasons":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"channels": map[string]any{"type": "array", "minItems": 1, "items": map[string]any{"type": "string"}},
+				"channels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			},
 		},
 	}
@@ -336,4 +345,4 @@ type AuditWriter interface {
 // CredentialRevisionAnnotation marks the control plane's credential revision on
 // a channel; its value is an opaque non-sensitive token, never the credential
 // (KOSD-C-14, NOTIFY-C-10).
-const CredentialRevisionAnnotation = APIGroup + "/credential-revision"
+const CredentialRevisionAnnotation = "kosd.tsic.top/credential-revision"

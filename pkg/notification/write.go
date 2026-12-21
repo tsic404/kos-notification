@@ -35,6 +35,10 @@ type ObjectWriter interface {
 type Writers struct {
 	// Objects writes the declared extension objects.
 	Objects ObjectWriter
+	// Channels reads the stored channel so a modification can keep an
+	// unchanged endpoint's credential or clear it when the endpoint changes
+	// (NOTIFY-C-1). It may be nil when every write is a create.
+	Channels ChannelReader
 	// Credentials is the control plane's credential store (KOSD-C-14).
 	Credentials CredentialStore
 	// Audit records the write in the control plane's audit stream; nil skips it.
@@ -45,16 +49,15 @@ type Writers struct {
 	Now func() time.Time
 }
 
-// ChannelWrite is one channel configuration write. The credential travels with
-// it and with nothing else (NOTIFY-C-5); an empty value declares a channel
-// without authentication and revokes a previously registered secret.
+// ChannelWrite is one channel configuration write (NOTIFY-C-1). The write-only
+// credential travels inside Spec.Configuration.BearerToken and with nothing
+// else (NOTIFY-C-5); its three-way state preserves, clears or replaces the
+// stored credential.
 type ChannelWrite struct {
 	// Name is the channel object name.
 	Name string
-	// Spec is the non-sensitive configuration.
+	// Spec is the closed channel configuration schema.
 	Spec ChannelSpec
-	// Credential is the secret to register for this channel; it is write-only.
-	Credential string
 }
 
 // SubscriptionWrite is one subscription configuration write (NOTIFY-C-1).
@@ -65,10 +68,31 @@ type SubscriptionWrite struct {
 	Spec SubscriptionSpec
 }
 
-// WriteChannel writes one channel configuration. The credential is applied
-// before the configuration is written and restored when that write fails, so a
-// channel never points at an unregistered secret and a failed write leaves no
-// registration behind (NOTIFY-C-5, KOSD-C-12).
+// tokenAction is what one channel write does with the stored credential.
+type tokenAction uint8
+
+const (
+	tokenClear tokenAction = iota
+	tokenPreserve
+	tokenReplace
+)
+
+// WriteChannelJSON decodes one submitted channel spec against the closed
+// schema and applies it through WriteChannel (NOTIFY-C-1).
+func (w Writers) WriteChannelJSON(ctx context.Context, session Session, name string, raw []byte) (Channel, error) {
+	spec, err := DecodeChannelSpec(raw)
+	if err != nil {
+		w.finish(session, KindChannel, name, "rejected")
+		return Channel{}, err
+	}
+	return w.WriteChannel(ctx, session, ChannelWrite{Name: name, Spec: spec})
+}
+
+// WriteChannel writes one channel configuration (NOTIFY-C-1). It first
+// synthesizes the final configuration from the submission and the stored
+// channel, validates that final configuration (including the credential path
+// check), then commits the credential and the object together. A failed write
+// leaves the previous object and credential untouched (NOTIFY-C-5, KOSD-C-12).
 func (w Writers) WriteChannel(ctx context.Context, session Session, write ChannelWrite) (Channel, error) {
 	if err := AllowWrite(KindChannel, session.Role); err != nil {
 		w.finish(session, KindChannel, write.Name, "rejected")
@@ -78,37 +102,95 @@ func (w Writers) WriteChannel(ctx context.Context, session Session, write Channe
 		w.finish(session, KindChannel, write.Name, "rejected")
 		return Channel{}, &Rejection{Code: CodeInvalidChannel, Reason: "渠道配置没有指定名称"}
 	}
+	existing, found, err := w.existingChannel(ctx, write.Name)
+	if err != nil {
+		w.finish(session, KindChannel, write.Name, "failed")
+		return Channel{}, err
+	}
+	action, token := w.tokenAction(write.Spec, existing, found)
 	if err := write.Spec.Validate(); err != nil {
 		w.finish(session, KindChannel, write.Name, "rejected")
 		return Channel{}, err
+	}
+	if action == tokenReplace {
+		if err := validateTokenInEndpoint(write.Spec.Configuration.Endpoint, token); err != nil {
+			w.finish(session, KindChannel, write.Name, "rejected")
+			return Channel{}, err
+		}
 	}
 	if w.Objects == nil {
 		w.finish(session, KindChannel, write.Name, "failed")
 		return Channel{}, fmt.Errorf("notification: the object writer is not configured")
 	}
 	restore := Restore(func(context.Context) error { return nil })
-	if w.Credentials != nil {
-		applied, err := w.Credentials.Put(ctx, write.Name, NewCredential(write.Credential))
+	switch action {
+	case tokenReplace:
+		if w.Credentials == nil {
+			w.finish(session, KindChannel, write.Name, "failed")
+			return Channel{}, fmt.Errorf("notification: a credential was supplied but no credential store is configured")
+		}
+		applied, err := w.Credentials.Put(ctx, write.Name, NewCredential(token))
 		if err != nil {
 			w.finish(session, KindChannel, write.Name, "failed")
 			return Channel{}, fmt.Errorf("register the credential of channel %s: %w", write.Name, err)
 		}
 		restore = applied
-	} else if write.Credential != "" {
-		w.finish(session, KindChannel, write.Name, "failed")
-		return Channel{}, fmt.Errorf("notification: a credential was supplied but no credential store is configured")
+	case tokenClear:
+		if w.Credentials != nil {
+			applied, err := w.Credentials.Put(ctx, write.Name, NewCredential(""))
+			if err != nil {
+				w.finish(session, KindChannel, write.Name, "failed")
+				return Channel{}, fmt.Errorf("clear the credential of channel %s: %w", write.Name, err)
+			}
+			restore = applied
+		}
 	}
-	configured, err := w.configured(ctx, write.Name)
-	if err != nil {
+	if err := w.Objects.Put(ctx, Object{Kind: KindChannel, Name: write.Name, Spec: write.Spec.Stored()}); err != nil {
 		w.finish(session, KindChannel, write.Name, "failed")
 		return Channel{}, restoreRegistration(ctx, restore, err)
 	}
-	if err := w.Objects.Put(ctx, Object{Kind: KindChannel, Name: write.Name, Spec: write.Spec}); err != nil {
-		w.finish(session, KindChannel, write.Name, "failed")
-		return Channel{}, restoreRegistration(ctx, restore, err)
+	credentialSet := action != tokenClear
+	if action == tokenPreserve {
+		configured, err := w.configured(ctx, write.Name)
+		if err == nil {
+			credentialSet = configured
+		} else {
+			credentialSet = existing.CredentialSet
+		}
 	}
 	w.finish(session, KindChannel, write.Name, "succeeded")
-	return ProjectChannel(write.Name, write.Spec, configured), nil
+	return ProjectChannel(write.Name, write.Spec, credentialSet), nil
+}
+
+// tokenAction decides what a submission does to the stored credential from
+// NOTIFY-C-1's create and modification rules.
+func (w Writers) tokenAction(spec ChannelSpec, existing Channel, found bool) (tokenAction, string) {
+	switch spec.Configuration.BearerToken.State() {
+	case TokenValue:
+		value, _ := spec.Configuration.BearerToken.Value()
+		return tokenReplace, value
+	case TokenNull:
+		return tokenClear, ""
+	default:
+		if found && !existing.Legacy && existing.Type == ChannelTypeWebhook &&
+			existing.Endpoint == spec.Configuration.Endpoint {
+			return tokenPreserve, ""
+		}
+		return tokenClear, ""
+	}
+}
+
+// existingChannel reads the channel currently stored, treating an unwired
+// lookup as no stored channel.
+func (w Writers) existingChannel(ctx context.Context, name string) (Channel, bool, error) {
+	if w.Channels == nil {
+		return Channel{}, false, nil
+	}
+	channel, found, err := w.Channels.Channel(ctx, name)
+	if err != nil {
+		return Channel{}, false, fmt.Errorf("read channel %s: %w", name, err)
+	}
+	return channel, found, nil
 }
 
 // restoreRegistration undoes the credential write a failed channel write had
@@ -219,7 +301,7 @@ func ComponentStatus(channels []Channel) map[string]any {
 	for _, channel := range channels {
 		rows = append(rows, map[string]any{
 			"name":          channel.Name,
-			"kind":          channel.Kind,
+			"type":          channel.Type,
 			"endpoint":      channel.Endpoint,
 			"credentialSet": channel.CredentialSet,
 		})

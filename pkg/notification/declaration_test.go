@@ -119,22 +119,55 @@ func TestManifestUsesTheFrameworkFieldSet(t *testing.T) {
 		}
 	}
 
-	// The credential is a write-only sensitive field of the channel structure,
-	// so no form reads it back (KOSD-C-14).
+	// The channel body is closed to type and configuration, and the token is a
+	// write-only sensitive field of the configuration, so no form reads it back
+	// (NOTIFY-C-1, KOSD-C-14).
 	channels, ok := checked.Configuration.Schema["channels"].(map[string]any)
 	if !ok {
 		t.Fatalf("the configuration schema declares no channel structure")
+	}
+	if channels["additionalProperties"] != false {
+		t.Errorf("the channel structure admits unknown fields")
+	}
+	if required, _ := channels["required"].([]any); !slices.Equal(required, []any{"type", "configuration"}) {
+		t.Errorf("the channel structure requires %v, want type and configuration", required)
 	}
 	properties, ok := channels["properties"].(map[string]any)
 	if !ok {
 		t.Fatalf("the channel structure declares no properties")
 	}
-	credential, ok := properties["credential"].(map[string]any)
+	if _, found := properties["credential"]; found {
+		t.Errorf("the channel structure still declares the old credential field")
+	}
+	configuration, ok := properties["configuration"].(map[string]any)
 	if !ok {
-		t.Fatalf("the channel structure declares no credential")
+		t.Fatalf("the channel structure declares no configuration")
+	}
+	if configuration["additionalProperties"] != false {
+		t.Errorf("the channel configuration admits unknown fields")
+	}
+	configurationProperties, ok := configuration["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("the channel configuration declares no properties")
+	}
+	credential, ok := configurationProperties["bearerToken"].(map[string]any)
+	if !ok {
+		t.Fatalf("the channel configuration declares no bearerToken")
 	}
 	if credential["sensitive"] != true || credential["writeOnly"] != true {
 		t.Errorf("the credential field is %v, want sensitive and write-only", credential)
+	}
+
+	// An empty subscription target set is valid, so the schema fixes no
+	// minimum length (NOTIFY-C-1).
+	subscriptions, ok := checked.Configuration.Schema["subscriptions"].(map[string]any)
+	if !ok {
+		t.Fatalf("the configuration schema declares no subscription structure")
+	}
+	subscriptionProperties, _ := subscriptions["properties"].(map[string]any)
+	channelsProperty, _ := subscriptionProperties["channels"].(map[string]any)
+	if _, fixed := channelsProperty["minItems"]; fixed {
+		t.Errorf("the subscription channel set declares a minimum: %v", channelsProperty)
 	}
 
 	if len(checked.Retention) != 3 {
@@ -180,6 +213,11 @@ func sortedKeys(record map[string]any) []string {
 // TestPackageDeclaresControllerObservationSet verifies NOTIFY-C-2's trigger
 // source: the delivery controller observes channel and subscription changes,
 // while it manages only the delivery record.
+//
+// KOSD-C-78 also admits the core observation item {"group":"","kind":"Event"}.
+// The shipped kos-sdk checkObserves still rejects an empty group, so naming it
+// here would make the declaration invalid; the core event observation is
+// blocked on that upstream change and reported on the development issue.
 func TestPackageDeclaresControllerObservationSet(t *testing.T) {
 	declared, err := Validated()
 	if err != nil {

@@ -28,7 +28,8 @@ func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) 
 	sends := newSender()
 	controlPlane := harness.NewControlPlane()
 	controlPlane.AddChannel(channelName, notification.ChannelSpec{
-		Kind: notification.ChannelKindWebhook, Endpoint: "https://hooks.example.test/kos",
+		Type:          notification.ChannelTypeWebhook,
+		Configuration: notification.ChannelConfiguration{Endpoint: "https://hooks.example.test/kos"},
 	}, channelSecret)
 	controlPlane.AddSubscription("apps", notification.SubscriptionSpec{
 		Source:   source,
@@ -36,7 +37,7 @@ func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) 
 		Channels: []string{channelName},
 	}, createdAt)
 	controlPlane.AddEvent(notification.Event{
-		Name: "shop.17f0", Source: source, Reason: "Failed", LastSeen: eventAt,
+		Name: "shop.17f0", Source: source, Reason: "Failed", CreationTimestamp: eventAt,
 	})
 
 	controller := controlPlane.ControllerWithSender(now, sends)
@@ -58,19 +59,12 @@ func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) 
 		t.Fatalf("the channel has %d attempts, want 1", len(attempts))
 	}
 	message := attempts[0].Message
-	if message.Subscription != "apps" || message.Channel != channelName {
-		t.Errorf("the delivery names subscription %q channel %q, want apps/%q",
-			message.Subscription, message.Channel, channelName)
+	triggerUID := expectedTriggerUID("event-uid:shop.17f0", "subscription-uid:apps")
+	if message.TriggerUID != triggerUID {
+		t.Errorf("the delivery triggerUID is %q, want %q", message.TriggerUID, triggerUID)
 	}
-	if message.Source != source {
-		t.Errorf("the delivery is about %+v, want %+v", message.Source, source)
-	}
-	if message.Kind != notification.TriggerKindEvent || message.Reason != "Failed" {
-		t.Errorf("the delivery reads kind %q reason %q, want the event's Failed",
-			message.Kind, message.Reason)
-	}
-	if !message.At.Equal(eventAt) {
-		t.Errorf("the delivery happened at %s, want the event's %s", message.At, eventAt)
+	if message.SourceUID != "source-uid:shop" {
+		t.Errorf("the delivery sourceUID is %q, want source-uid:shop", message.SourceUID)
 	}
 	if attempts[0].Secret != channelSecret {
 		t.Errorf("the sender received a credential other than the channel's registered one")
@@ -90,6 +84,30 @@ func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) 
 	}
 	if record.Spec.Subscription != "apps" {
 		t.Errorf("the record's subscription is %q, want %q", record.Spec.Subscription, "apps")
+	}
+	if record.Spec.SubscriptionUID != "subscription-uid:apps" {
+		t.Errorf("the record's subscription UID is %q", record.Spec.SubscriptionUID)
+	}
+	if record.Spec.TriggerUID != triggerUID {
+		t.Errorf("the record's trigger UID is %q, want %q", record.Spec.TriggerUID, triggerUID)
+	}
+	if record.Spec.SourceEventUID != "event-uid:shop.17f0" {
+		t.Errorf("the record's source event UID is %q", record.Spec.SourceEventUID)
+	}
+	if record.Spec.SourceUID != "source-uid:shop" {
+		t.Errorf("the record's source UID is %q", record.Spec.SourceUID)
+	}
+	if record.Spec.ChannelUID != "channel-uid:hooks" {
+		t.Errorf("the record's channel UID is %q", record.Spec.ChannelUID)
+	}
+	if record.Spec.TriggerChannelUIDs == nil || !slices.Equal(record.Spec.TriggerChannelUIDs, []string{"channel-uid:hooks"}) {
+		t.Errorf("the record's channel snapshot is %v", record.Spec.TriggerChannelUIDs)
+	}
+	if record.Spec.AttemptUID == "" {
+		t.Errorf("the record carries no attempt UID")
+	}
+	if !record.Spec.At.Equal(eventAt) {
+		t.Errorf("the record happened at %s, want %s", record.Spec.At, eventAt)
 	}
 	if record.Spec.Source != source {
 		t.Errorf("the record's source is %+v, want %+v", record.Spec.Source, source)
@@ -115,7 +133,7 @@ func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) 
 	// starts over, and replaying a round adds no attempt (NOTIFY-C-2).
 	secondAt := now.Add(-30 * time.Second)
 	controlPlane.AddEvent(notification.Event{
-		Name: "shop.17f1", Source: source, Reason: "Failed", LastSeen: secondAt,
+		Name: "shop.17f1", Source: source, Reason: "Failed", CreationTimestamp: secondAt,
 	})
 	if _, err := controller.Sync(ctx); err != nil {
 		t.Fatalf("deliver the second matching event: %v", err)
@@ -127,9 +145,9 @@ func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) 
 	if len(attempts) != 2 {
 		t.Fatalf("the channel has %d attempts after two matches, want 2", len(attempts))
 	}
-	if !attempts[1].Message.At.Equal(secondAt) || attempts[1].Message.Reason != "Failed" {
-		t.Errorf("the second delivery reads %s/%q, want the second event's %s/Failed",
-			attempts[1].Message.At, attempts[1].Message.Reason, secondAt)
+	secondTriggerUID := expectedTriggerUID("event-uid:shop.17f1", "subscription-uid:apps")
+	if attempts[1].Message.TriggerUID != secondTriggerUID {
+		t.Errorf("the second delivery triggerUID is %q, want %q", attempts[1].Message.TriggerUID, secondTriggerUID)
 	}
 	records = recordsOf(t, controlPlane, channelName, "apps", source)
 	if len(records) != 2 {
@@ -138,10 +156,15 @@ func TestSync__delivers_a_matching_event_and_records_each_attempt(t *testing.T) 
 	if records[0].Name == records[1].Name {
 		t.Fatalf("the two deliveries share the record name %q", records[0].Name)
 	}
+	events := map[string]bool{}
 	for _, record := range records {
 		if record.Spec.Attempt != 1 || record.Spec.Result != notification.ResultDelivered {
 			t.Errorf("record %s reads attempt %d result %q", record.Name, record.Spec.Attempt, record.Spec.Result)
 		}
+		events[record.Spec.SourceEventUID] = true
+	}
+	if !events["event-uid:shop.17f0"] || !events["event-uid:shop.17f1"] {
+		t.Errorf("the two records name events %v, want both accepted events", events)
 	}
 	if _, err := controller.Sync(ctx); err != nil {
 		t.Fatalf("replay the round: %v", err)

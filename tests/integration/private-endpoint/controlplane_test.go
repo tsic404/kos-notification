@@ -49,7 +49,7 @@ func TestControlPlaneClient__presents_the_backend_identity_over_mtls(t *testing.
 			"configVersion": received.ConfigVersion,
 			"destination":   received.Destination,
 			"expiresAt":     time.Now().Add(time.Minute).UTC().Format(time.RFC3339),
-			"credential":    map[string]any{"token": "token-1"},
+			"credential":    map[string]any{"bearerToken": "token-1"},
 		}
 		if err := json.NewEncoder(w).Encode(answer); err != nil {
 			t.Errorf("encode the credential answer: %v", err)
@@ -74,7 +74,7 @@ func TestControlPlaneClient__presents_the_backend_identity_over_mtls(t *testing.
 		t.Fatalf("build the credential client: %v", err)
 	}
 	request := backend.CredentialUseRequest{
-		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
 		Destination: "https://hooks.example.test/notify",
 	}
 	result, err := client.Use(context.Background(), request)
@@ -92,9 +92,9 @@ func TestControlPlaneClient__presents_the_backend_identity_over_mtls(t *testing.
 		t.Errorf("the credential result does not echo the request: %+v", result)
 	}
 	var credential struct {
-		Token string `json:"token"`
+		BearerToken string `json:"bearerToken"`
 	}
-	if err := json.Unmarshal(result.Credential, &credential); err != nil || credential.Token != "token-1" {
+	if err := json.Unmarshal(result.Credential, &credential); err != nil || credential.BearerToken != "token-1" {
 		t.Errorf("the credential object reads %s", result.Credential)
 	}
 }

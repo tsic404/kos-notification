@@ -55,6 +55,19 @@ func newTestAuthority(t *testing.T) *testAuthority {
 
 // issue signs one leaf certificate and returns its PEM files.
 func (a *testAuthority) issue(t *testing.T, name string, usages []x509.ExtKeyUsage) (certPEM, keyPEM []byte, certificate tls.Certificate) {
+	return a.issueWithNames(t, name, []string{"localhost"}, usages)
+}
+
+// issueForHosts signs one leaf certificate for the supplied DNS names and
+// returns the TLS key pair.
+func (a *testAuthority) issueForHosts(t *testing.T, name string, dnsNames []string) tls.Certificate {
+	t.Helper()
+	_, _, certificate := a.issueWithNames(t, name, dnsNames, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	return certificate
+}
+
+// issueWithNames signs one leaf certificate for the supplied names.
+func (a *testAuthority) issueWithNames(t *testing.T, name string, dnsNames []string, usages []x509.ExtKeyUsage) (certPEM, keyPEM []byte, certificate tls.Certificate) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -67,7 +80,7 @@ func (a *testAuthority) issue(t *testing.T, name string, usages []x509.ExtKeyUsa
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  usages,
-		DNSNames:     []string{"localhost"},
+		DNSNames:     dnsNames,
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, a.certificate, public, a.key)

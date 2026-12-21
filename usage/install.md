@@ -49,6 +49,8 @@ go run ./cmd/kos-notification-pack \
 
 4. 给控制器批准命名空间。订阅来源所在命名空间必须在安装时作为 `--application` 给出；否则控制器读不到该命名空间的事件，投递不会发生。
 
+当前正式入口尚未接通新渠道凭据写路径：`kosd` 通用写入口只剥离旧 `spec.credential`，不剥离 `spec.configuration.bearerToken`，因此不要在正式安装上提交真实凭据，直到上游接通（见 [delivery.md](delivery.md) 与 [reference.md](../reference.md#跨仓接口落差)）。
+
 ## 卸载与停用
 
 - 停用按 `KOSD-C-28` 撤下页面与对象类并保留对象；重新启用后恢复新增，已有记录不变。
@@ -62,6 +64,6 @@ go run ./cmd/kos-notification-pack \
 | `ControllerReady=False` | 包是否声明了 digest 固定的控制器镜像；控制面能否拉取；私有 mTLS 端点是否就绪。 |
 | 页面出现但没有投递记录 | 当前没有受支持的事件触发入口；确认是否有渠道/订阅等调和来源启动了一轮，以及该轮是否读到匹配输入。无匹配时不会产生尝试或记录。 |
 | 记录失败原因为 `channel_credential_missing` | 渠道写入是否带上了凭据；控制面的渠道凭据存储是否已接线。 |
-| 渠道读取不显示值 | 通知页的渠道项只显示 `credentialSet`；通用对象读取返回不含凭据值的对象，也不返回 `credentialSet`。 |
+| 渠道读取不显示值 | 通知页的渠道项只显示 `credentialSet`；通用对象读取返回所存对象，现状只保证不返回经正式入口剥离的旧 `spec.credential` 值，也不返回 `credentialSet`，不隐藏当前通用写入口未剥离的嵌套 `spec.configuration.bearerToken`；正式入口接通前不要提交真实凭据。 |
 | 接收端收到 4xx/5xx | 投递按失败记录原因并有界重试；接收端必须返回 2xx。 |
 | 投递记录不可见 | 通知页过滤无权记录；`RecordNotVisible` 只在产品 `RecordReader.Read` 出现；通用对象路由不做本产品过滤。 |

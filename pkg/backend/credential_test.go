@@ -30,7 +30,7 @@ func answerResponse(t *testing.T, answer map[string]any) *http.Response {
 // (KOSD-C-112, KOSD-C-113). The mTLS handshake itself is integration work.
 func TestCredentialUse__posts_the_attempt_and_returns_the_echoed_credential(t *testing.T) {
 	request := CredentialUseRequest{
-		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
 		Destination: "https://hooks.example.test/notify",
 	}
 	var gotPath, gotMethod, gotContentType string
@@ -69,9 +69,9 @@ func TestCredentialUse__posts_the_attempt_and_returns_the_echoed_credential(t *t
 		t.Errorf("the credential result expires at %v", result.ExpiresAt)
 	}
 	var credential struct {
-		Token string `json:"token"`
+		BearerToken string `json:"bearerToken"`
 	}
-	if err := json.Unmarshal(result.Credential, &credential); err != nil || credential.Token != "token-1" {
+	if err := json.Unmarshal(result.Credential, &credential); err != nil || credential.BearerToken != "token-1" {
 		t.Errorf("the credential object reads %s", result.Credential)
 	}
 }
@@ -80,7 +80,7 @@ func TestCredentialUse__posts_the_attempt_and_returns_the_echoed_credential(t *t
 // every echoed field is checked before the send (KOSD-C-114).
 func TestCredentialUse__refuses_an_answer_that_does_not_echo_the_attempt(t *testing.T) {
 	request := CredentialUseRequest{
-		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
 		Destination: "https://hooks.example.test/notify",
 	}
 	mutations := map[string]func(map[string]any){
@@ -108,7 +108,7 @@ func TestCredentialUse__refuses_an_answer_that_does_not_echo_the_attempt(t *test
 // non-200 code mapping (KOSD-C-114).
 func TestCredentialUse__maps_each_control_plane_refusal_to_its_code(t *testing.T) {
 	request := CredentialUseRequest{
-		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
 		Destination: "https://hooks.example.test/notify",
 	}
 	cases := []struct {
@@ -124,6 +124,8 @@ func TestCredentialUse__maps_each_control_plane_refusal_to_its_code(t *testing.T
 		{name: "target mismatch", status: http.StatusConflict, body: `{"code":"credential_target_mismatch"}`, want: CodeCredentialTargetMismatch},
 		{name: "unknown conflict", status: http.StatusConflict, body: `{"code":"something_else"}`, want: CodeCredentialUseUnavailable},
 		{name: "credential missing", status: http.StatusUnprocessableEntity, body: `{"code":"channel_credential_missing"}`, want: CodeChannelCredentialMissing},
+		{name: "unprocessable without its code", status: http.StatusUnprocessableEntity, body: `{}`, want: CodeCredentialUseUnavailable},
+		{name: "unprocessable with another code", status: http.StatusUnprocessableEntity, body: `{"code":"credential_request_invalid"}`, want: CodeCredentialUseUnavailable},
 		{name: "unavailable", status: http.StatusServiceUnavailable, body: `{"code":"credential_use_unavailable"}`, want: CodeCredentialUseUnavailable},
 		{name: "unexpected", status: http.StatusInternalServerError, body: `{"code":"internal"}`, want: CodeCredentialUseUnavailable},
 	}
@@ -145,12 +147,66 @@ func TestCredentialUse__maps_each_control_plane_refusal_to_its_code(t *testing.T
 	}
 }
 
+// TestCredentialUse__requires_the_standalone_no_store_directive verifies the
+// Cache-Control answer must carry an independent no-store directive, parsed
+// case-insensitively on commas rather than matched as a substring
+// (KOSD-C-114).
+func TestCredentialUse__requires_the_standalone_no_store_directive(t *testing.T) {
+	request := CredentialUseRequest{
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
+		Destination: "https://hooks.example.test/notify",
+	}
+	cases := []struct {
+		name   string
+		values []string
+		accept bool
+	}{
+		{name: "bare directive", values: []string{"no-store"}, accept: true},
+		{name: "case insensitive", values: []string{"No-Store"}, accept: true},
+		{name: "with other directives", values: []string{"public, no-store, max-age=0"}, accept: true},
+		{name: "second header", values: []string{"public", "NO-STORE"}, accept: true},
+		{name: "quoted argument with comma", values: []string{`foo="a,b", no-store`}, accept: true},
+		{name: "prefix in directive name", values: []string{"x-no-store"}, accept: false},
+		{name: "suffix in directive name", values: []string{"no-store-foo"}, accept: false},
+		{name: "with an argument", values: []string{"no-store=1"}, accept: false},
+		{name: "inside a quoted argument", values: []string{`foo="no-store"`}, accept: false},
+		{name: "inside a quoted comma argument", values: []string{`foo="a, no-store"`}, accept: false},
+		{name: "unrelated directive", values: []string{"no-cache"}, accept: false},
+		{name: "missing", values: nil, accept: false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			client := scriptedCredentialClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				resp := credentialResponse(t, request, "token-1")
+				delete(resp.Header, "Cache-Control")
+				for _, value := range test.values {
+					resp.Header.Add("Cache-Control", value)
+				}
+				return resp, nil
+			}))
+			result, err := client.Use(context.Background(), request)
+			if test.accept {
+				if err != nil {
+					t.Fatalf("Cache-Control %v was refused: %v", test.values, err)
+				}
+				if result.Destination != request.Destination {
+					t.Fatalf("the accepted answer reads %+v", result)
+				}
+				return
+			}
+			if code := credentialCode(t, err); code != CodeCredentialUseUnavailable {
+				t.Fatalf("Cache-Control %v reads %q, want %q", test.values, code, CodeCredentialUseUnavailable)
+			}
+		})
+	}
+}
+
 // TestCredentialUse__refuses_an_answer_without_its_contract_fields verifies a
 // 200 answer without the no-store header, a UTC expiry, or an object credential
 // is refused (KOSD-C-114).
 func TestCredentialUse__refuses_an_answer_without_its_contract_fields(t *testing.T) {
 	request := CredentialUseRequest{
-		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
 		Destination: "https://hooks.example.test/notify",
 	}
 	cases := []struct {
@@ -210,10 +266,11 @@ func TestCredentialUse__refuses_an_incomplete_attempt_before_the_request(t *test
 		return httpResponse(http.StatusNoContent, ""), nil
 	}))
 	for _, request := range []CredentialUseRequest{
-		{ChannelUID: "channel-uid", ConfigVersion: "42", Destination: "https://hooks.example.test"},
-		{AttemptID: "attempt-1", ConfigVersion: "42", Destination: "https://hooks.example.test"},
+		{ChannelUID: "channel-uid", ConfigVersion: "42.0", Destination: "https://hooks.example.test"},
+		{AttemptID: "attempt-1", ConfigVersion: "42.0", Destination: "https://hooks.example.test"},
 		{AttemptID: "attempt-1", ChannelUID: "channel-uid", Destination: "https://hooks.example.test"},
-		{AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42"},
+		{AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0"},
+		{AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42", Destination: "https://hooks.example.test"},
 	} {
 		_, err := client.Use(context.Background(), request)
 		if code := credentialCode(t, err); code != CodeCredentialRequestInvalid {
@@ -233,7 +290,7 @@ func TestCredentialUse__maps_a_transport_failure(t *testing.T) {
 		return nil, errors.New("dial tcp: connection refused")
 	}))
 	_, err := client.Use(context.Background(), CredentialUseRequest{
-		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
 		Destination: "https://hooks.example.test/notify",
 	})
 	if code := credentialCode(t, err); code != CodeCredentialTransportFailed {
@@ -252,7 +309,7 @@ func TestCredentialUse__surfaces_no_credential_in_a_failure(t *testing.T) {
 		return resp, nil
 	}))
 	_, err := client.Use(context.Background(), CredentialUseRequest{
-		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42",
+		AttemptID: "attempt-1", ChannelUID: "channel-uid", ConfigVersion: "42.0",
 		Destination: "https://hooks.example.test/notify",
 	})
 	if err == nil {
@@ -284,7 +341,7 @@ func credentialAnswer(request CredentialUseRequest, secret string) map[string]an
 		"configVersion": request.ConfigVersion,
 		"destination":   request.Destination,
 		"expiresAt":     time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339),
-		"credential":    map[string]any{"token": secret},
+		"credential":    map[string]any{"bearerToken": secret},
 	}
 }
 

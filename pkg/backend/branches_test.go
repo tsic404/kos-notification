@@ -10,13 +10,13 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"io"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -115,6 +115,60 @@ func TestChannel__reads_not_found_as_missing(t *testing.T) {
 	}
 }
 
+// TestChannelByUID__resolves_a_snapshot_channel_by_its_immutable_identity
+// verifies snapshot recovery reads a channel by UID independently of the
+// subscription's current target names (NOTIFY-C-2).
+func TestChannelByUID__resolves_a_snapshot_channel_by_its_immutable_identity(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{ChannelResource: "ChannelList"},
+		channelObject("hooks", map[string]any{"type": "webhook",
+			"configuration": map[string]any{"endpoint": "https://hooks.example.test/kos"}}),
+	)
+	reader, err := NewDynamicReader(client, nil)
+	if err != nil {
+		t.Fatalf("build the reader: %v", err)
+	}
+	channel, found, err := reader.ChannelByUID(context.Background(), "uid-1")
+	if err != nil || !found {
+		t.Fatalf("ChannelByUID = found %v err %v, want the stored channel", found, err)
+	}
+	if channel.Name != "hooks" || channel.UID != "uid-1" || !channel.Deliverable() {
+		t.Fatalf("ChannelByUID returned %+v, want the deliverable hooks channel", channel)
+	}
+	if _, found, err := reader.ChannelByUID(context.Background(), "missing"); err != nil || found {
+		t.Fatalf("ChannelByUID(missing) = found %v err %v, want not found", found, err)
+	}
+
+	t.Run("list failure", func(t *testing.T) {
+		failing := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+			runtime.NewScheme(),
+			map[schema.GroupVersionResource]string{ChannelResource: "ChannelList"},
+		)
+		failing.PrependReactor("list", "channels", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "channels"}, "", errors.New("denied"))
+		})
+		reader, _ := NewDynamicReader(failing, nil)
+		if _, found, err := reader.ChannelByUID(context.Background(), "uid-1"); err == nil || found {
+			t.Fatalf("ChannelByUID = found %v err %v, want a list error", found, err)
+		}
+	})
+
+	t.Run("decode failure", func(t *testing.T) {
+		broken := channelObject("broken", map[string]any{"type": "webhook", "configuration": "not-an-object"})
+		broken.SetUID("uid-broken")
+		client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+			runtime.NewScheme(),
+			map[schema.GroupVersionResource]string{ChannelResource: "ChannelList"},
+			broken,
+		)
+		reader, _ := NewDynamicReader(client, nil)
+		if _, found, err := reader.ChannelByUID(context.Background(), "uid-broken"); err == nil || found {
+			t.Fatalf("ChannelByUID = found %v err %v, want a decode error", found, err)
+		}
+	})
+}
+
 // TestObjectState__reads_a_deleted_object_as_not_found verifies NOTIFY-C-2's
 // deletion boundary: a deleted source reads as not found.
 func TestObjectState__reads_a_deleted_object_as_not_found(t *testing.T) {
@@ -186,7 +240,7 @@ func TestCreateRecord__writes_one_attempt(t *testing.T) {
 		Spec: notification.RecordSpec{Channel: "hooks", Subscription: "sub",
 			Source: notification.ObjectRef{Kind: "Application", Name: "shop"}, Attempt: 1},
 	}
-	if err := reader.CreateRecord(context.Background(), record); err != nil {
+	if _, err := reader.CreateRecord(context.Background(), record); err != nil {
 		t.Fatalf("CreateRecord = %v", err)
 	}
 	got, err := reader.Records(context.Background(), notification.RecordQuery{Channel: "hooks", Subscription: "sub", Source: record.Spec.Source})
@@ -201,10 +255,10 @@ func TestCreateRecord__reports_an_existing_attempt(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	reader, _ := NewDynamicReader(client, nil)
 	record := notification.Record{Name: "attempt-1", Spec: notification.RecordSpec{Channel: "hooks"}}
-	if err := reader.CreateRecord(context.Background(), record); err != nil {
+	if _, err := reader.CreateRecord(context.Background(), record); err != nil {
 		t.Fatalf("first CreateRecord = %v", err)
 	}
-	err := reader.CreateRecord(context.Background(), record)
+	_, err := reader.CreateRecord(context.Background(), record)
 	if !errors.Is(err, notification.ErrRecordExists) {
 		t.Fatalf("second CreateRecord = %v, want ErrRecordExists", err)
 	}
@@ -284,25 +338,27 @@ func TestAttemptError__renders_each_shape(t *testing.T) {
 	}
 }
 
-// TestBearerToken__accepts_each_credential_shape verifies the webhook token
-// reads from a bare string or a token/secret/value object.
-func TestBearerToken__accepts_each_credential_shape(t *testing.T) {
-	for name, in := range map[string]string{
-		"bare string": `"abc"`,
-		"token":       `{"token":"abc"}`,
-		"secret":      `{"secret":"abc"}`,
-		"value":       `{"value":"abc"}`,
-	} {
-		got, err := bearerToken([]byte(in))
-		if err != nil || got != "abc" {
-			t.Fatalf("%s: token = %q err %v, want abc", name, got, err)
-		}
+// TestBearerToken__accepts_only_the_fixed_webhook_shape verifies NOTIFY-C-10's
+// success shape: only {"bearerToken":"..."} is accepted.
+func TestBearerToken__accepts_only_the_fixed_webhook_shape(t *testing.T) {
+	if got, err := bearerToken([]byte(`{"bearerToken":"abc"}`)); err != nil || got != "abc" {
+		t.Fatalf("token = %q err %v, want abc", got, err)
 	}
 	for name, in := range map[string]string{
-		"empty":      ``,
-		"object gap": `{}`,
-		"list":       `[1]`,
-		"number":     `123`,
+		"bare string":   `"abc"`,
+		"token":         `{"token":"abc"}`,
+		"secret":        `{"secret":"abc"}`,
+		"value":         `{"value":"abc"}`,
+		"extra field":   `{"bearerToken":"abc","other":1}`,
+		"empty token":   `{"bearerToken":""}`,
+		"null token":    `{"bearerToken":null}`,
+		"token not str": `{"bearerToken":7}`,
+		"control char":  `{"bearerToken":"a\u0001b"}`,
+		"too long":      `{"bearerToken":"` + strings.Repeat("a", 2049) + `"}`,
+		"empty":         ``,
+		"object gap":    `{}`,
+		"list":          `[1]`,
+		"number":        `123`,
 	} {
 		if _, err := bearerToken([]byte(in)); err == nil {
 			t.Fatalf("%s: accepted an invalid credential", name)
@@ -405,46 +461,38 @@ func TestAttemptError__Unwrap_exposes_the_send_failure(t *testing.T) {
 }
 
 // TestWebhookSender__Send_posts_the_message_with_the_channel_secret verifies
-// the adapter posts the message to the configured endpoint with the channel's
-// secret and accepts a 2xx answer (NOTIFY-C-11).
+// the adapter posts the two-field message to the verified endpoint with the
+// channel's secret and accepts a 2xx answer (NOTIFY-C-11, NOTIFY-ADR-001).
 func TestWebhookSender__Send_posts_the_message_with_the_channel_secret(t *testing.T) {
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
 	var (
-		gotURL     string
 		gotMethod  string
 		gotAuth    string
 		gotType    string
 		gotMessage notification.Message
 	)
-	sender := WebhookSender{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		gotURL = request.URL.String()
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		gotMethod = request.Method
 		gotAuth = request.Header.Get("Authorization")
 		gotType = request.Header.Get("Content-Type")
 		if err := json.NewDecoder(request.Body).Decode(&gotMessage); err != nil {
 			t.Errorf("decode the posted message: %v", err)
 		}
-		return &http.Response{
-			StatusCode: http.StatusAccepted,
-			Body:       io.NopCloser(strings.NewReader("")),
-			Header:     http.Header{},
-		}, nil
-	})}
-	at := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
-	message := notification.Message{
-		Subscription: "apps",
-		Channel:      "hooks",
-		Source:       notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"},
-		Kind:         notification.TriggerKindEvent,
-		Reason:       "Failed",
-		At:           at,
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	sender := WebhookSender{
+		Resolver: resolverFunc(func(context.Context, string, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("8.8.8.8")}, nil
+		}),
+		DialContext: server.dialer(nil),
+		RootCAs:     authority.pool(t),
 	}
+	message := notification.Message{TriggerUID: "trigger-1", SourceUID: "source-1"}
 	if err := sender.Send(context.Background(),
 		notification.Channel{Name: "hooks", Endpoint: "https://hooks.example.test/kos"},
 		"secret-1", message); err != nil {
 		t.Fatalf("Send = %v", err)
-	}
-	if gotURL != "https://hooks.example.test/kos" {
-		t.Errorf("the request went to %q, want the channel's endpoint", gotURL)
 	}
 	if gotMethod != http.MethodPost {
 		t.Errorf("the request method is %q, want POST", gotMethod)
@@ -455,35 +503,32 @@ func TestWebhookSender__Send_posts_the_message_with_the_channel_secret(t *testin
 	if gotType != "application/json" {
 		t.Errorf("the Content-Type is %q, want application/json", gotType)
 	}
-	if gotMessage.Subscription != "apps" || gotMessage.Channel != "hooks" ||
-		gotMessage.Reason != "Failed" || !gotMessage.At.Equal(at) {
-		t.Errorf("the posted message reads %+v, want the trigger's identity", gotMessage)
-	}
-	if gotMessage.Source != message.Source || gotMessage.Kind != message.Kind {
-		t.Errorf("the posted message reads source %+v kind %q, want %+v/%q",
-			gotMessage.Source, gotMessage.Kind, message.Source, message.Kind)
+	if gotMessage != message {
+		t.Errorf("the posted message reads %+v, want %+v", gotMessage, message)
 	}
 }
 
 // TestWebhookSender__Send_rejects_a_non_2xx_answer verifies a refused answer is
-// a delivery failure, not a silent success (NOTIFY-C-4).
+// a delivery failure carrying webhook_http_rejected (NOTIFY-C-4, NOTIFY-C-12).
 func TestWebhookSender__Send_rejects_a_non_2xx_answer(t *testing.T) {
-	sender := WebhookSender{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusBadGateway,
-			Status:     "502 Bad Gateway",
-			Body:       io.NopCloser(strings.NewReader("")),
-			Header:     http.Header{},
-		}, nil
-	})}
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	sender := WebhookSender{
+		Resolver: resolverFunc(func(context.Context, string, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("8.8.8.8")}, nil
+		}),
+		DialContext: server.dialer(nil),
+		RootCAs:     authority.pool(t),
+	}
 	err := sender.Send(context.Background(),
 		notification.Channel{Name: "hooks", Endpoint: "https://hooks.example.test/kos"},
-		"secret-1", notification.Message{})
-	if err == nil {
-		t.Fatal("Send accepted a 502 answer")
-	}
-	if !strings.Contains(err.Error(), "502") {
-		t.Errorf("Send = %v, want the channel's answer in the failure", err)
+		"secret-1", notification.Message{TriggerUID: "t", SourceUID: "s"})
+	var sendErr *notification.SendError
+	if !errors.As(err, &sendErr) || sendErr.Reason() != notification.ReasonWebhookHTTPRejected {
+		t.Fatalf("Send = %v, want webhook_http_rejected", err)
 	}
 }
 

@@ -1,4 +1,10 @@
-.PHONY: check build vet test cover acceptance pack
+.PHONY: check build vet test cover acceptance pack image
+
+# Local image reference; CI does not build or push the image. Publish the image
+# under a registry reference and pass the resulting manifest digest to
+# kos-notification-pack's --controller-image flag.
+DOCKER ?= docker
+CONTROLLER_IMAGE ?= kos-notification-controller:dev
 
 # The minimum statement coverage the product source must hold. Go's cover tool
 # counts statements, not physical lines; the rate is compared exactly before any
@@ -35,3 +41,6 @@ acceptance:
 
 pack:
 	go run ./cmd/kos-notification-pack
+
+image:
+	$(DOCKER) build -t $(CONTROLLER_IMAGE) .

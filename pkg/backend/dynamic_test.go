@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -27,22 +28,55 @@ func TestChannelOfCarriesNativeIdentity(t *testing.T) {
 			"name":            "hooks",
 			"uid":             "channel-uid",
 			"resourceVersion": "17",
+			"generation":      int64(17),
 		},
 		"spec": map[string]any{
-			"kind":     notification.ChannelKindWebhook,
-			"endpoint": "https://hooks.example.test/notify",
+			"type": "webhook",
+			"configuration": map[string]any{
+				"endpoint": "https://hooks.example.test/notify",
+			},
 		},
 	}}
 	channel, err := channelOf(object)
 	if err != nil {
 		t.Fatalf("project the channel: %v", err)
 	}
-	if channel.Name != "hooks" || channel.Kind != notification.ChannelKindWebhook ||
+	if channel.Name != "hooks" || channel.Type != notification.ChannelTypeWebhook ||
 		channel.Endpoint != "https://hooks.example.test/notify" {
 		t.Errorf("the channel projection reads %+v", channel)
 	}
-	if channel.UID != "channel-uid" || channel.ConfigVersion != "17" {
-		t.Errorf("the channel identity reads %q/%q, want channel-uid/17", channel.UID, channel.ConfigVersion)
+	if channel.UID != "channel-uid" || channel.ConfigVersion != "17.0" {
+		t.Errorf("the channel identity reads %q/%q, want channel-uid/17.0", channel.UID, channel.ConfigVersion)
+	}
+	if channel.Legacy || !channel.Deliverable() {
+		t.Errorf("a compliant channel reads legacy=%v deliverable=%v", channel.Legacy, channel.Deliverable())
+	}
+}
+
+// TestChannelOfProjectsLegacyChannelsAsReadOnly verifies a channel stored in
+// the retained spec.kind/spec.endpoint shape stays readable and is never
+// delivered (NOTIFY-C-1, ADR-001).
+func TestChannelOfProjectsLegacyChannelsAsReadOnly(t *testing.T) {
+	object := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": notification.APIGroup + "/" + notification.ObjectVersion,
+		"kind":       notification.KindChannel,
+		"metadata": map[string]any{
+			"name": "old-hooks", "uid": "legacy-uid", "generation": int64(3),
+		},
+		"spec": map[string]any{
+			"kind":     "webhook",
+			"endpoint": "http://internal.example.test/hook",
+		},
+	}}
+	channel, err := channelOf(object)
+	if err != nil {
+		t.Fatalf("project the legacy channel: %v", err)
+	}
+	if !channel.Legacy || channel.Deliverable() {
+		t.Fatalf("the legacy channel reads legacy=%v deliverable=%v", channel.Legacy, channel.Deliverable())
+	}
+	if channel.Endpoint != "http://internal.example.test/hook" || channel.ConfigVersion != "3.0" {
+		t.Errorf("the legacy channel reads %+v", channel)
 	}
 }
 
@@ -55,6 +89,7 @@ func TestSubscriptionStateProjectsSpec(t *testing.T) {
 		"kind":       notification.KindSubscription,
 		"metadata": map[string]any{
 			"name":              "apps",
+			"uid":               "subscription-uid",
 			"creationTimestamp": createdAt.Format(time.RFC3339),
 		},
 		"spec": map[string]any{
@@ -69,8 +104,8 @@ func TestSubscriptionStateProjectsSpec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("project the subscription: %v", err)
 	}
-	if state.Name != "apps" || !state.CreatedAt.Equal(createdAt) {
-		t.Errorf("the subscription reads %q established at %v", state.Name, state.CreatedAt)
+	if state.Name != "apps" || state.UID != "subscription-uid" || !state.CreatedAt.Equal(createdAt) {
+		t.Errorf("the subscription reads %q/%q established at %v", state.Name, state.UID, state.CreatedAt)
 	}
 	if state.Spec.Source.Kind != notification.KindApplication ||
 		state.Spec.Source.Name != "shop" || len(state.Spec.Channels) != 1 ||
@@ -80,23 +115,29 @@ func TestSubscriptionStateProjectsSpec(t *testing.T) {
 }
 
 // TestEventOfProjectsInvolvedObject verifies the event read names the source
-// object, the reason and the newest observation (KOSD-C-64).
+// object, the reason, the immutable UID and the creation timestamp; series and
+// lastTimestamp never decide eligibility (NOTIFY-C-2).
 func TestEventOfProjectsInvolvedObject(t *testing.T) {
 	observed := time.Date(2026, 12, 7, 9, 59, 0, 0, time.UTC)
+	created := observed.Add(-time.Hour)
 	object := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Event",
 		"metadata": map[string]any{
 			"name":              "shop.1",
 			"namespace":         "apps",
-			"creationTimestamp": observed.Add(-time.Hour).Format(time.RFC3339),
+			"uid":               "event-uid-1",
+			"resourceVersion":   "12",
+			"creationTimestamp": created.Format(time.RFC3339),
 		},
 		"involvedObject": map[string]any{
 			"apiVersion": "kos.tsic.top/v1beta1", "kind": notification.KindApplication,
-			"namespace": "apps", "name": "shop",
+			"namespace": "apps", "name": "shop", "uid": "source-uid-1",
 		},
-		"reason": "Failed",
-		"series": map[string]any{"lastObservedTime": observed.Format(time.RFC3339)},
+		"reason":        "Failed",
+		"series":        map[string]any{"lastObservedTime": observed.Format(time.RFC3339)},
+		"lastTimestamp": observed.Format(time.RFC3339),
+		"count":         int64(9),
 	}}
 	event, ok, err := eventOf(object)
 	if err != nil {
@@ -105,7 +146,9 @@ func TestEventOfProjectsInvolvedObject(t *testing.T) {
 	if !ok {
 		t.Fatalf("the event was skipped")
 	}
-	if event.Name != "apps/shop.1" || event.Reason != "Failed" || !event.LastSeen.Equal(observed) {
+	if event.Name != "apps/shop.1" || event.UID != "event-uid-1" || event.ResourceVersion != "12" ||
+		event.Reason != "Failed" || !event.CreationTimestamp.Equal(created) ||
+		event.SourceUID != "source-uid-1" {
 		t.Errorf("the event reads %+v", event)
 	}
 	if event.Source != (notification.ObjectRef{
@@ -121,14 +164,22 @@ func TestRecordOfDecodesAttempt(t *testing.T) {
 	object := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "delivery-abc-2"},
 		"spec": map[string]any{
-			"channel":      "hooks",
-			"subscription": "apps",
+			"triggerUID":         "trigger-1",
+			"sourceEventUID":     "event-1",
+			"triggerChannelUIDs": []any{"channel-uid:hooks"},
+			"channel":            "hooks",
+			"channelUID":         "channel-uid:hooks",
+			"subscription":       "apps",
+			"subscriptionUID":    "subscription-uid:apps",
 			"source": map[string]any{
 				"kind": notification.KindApplication, "namespace": "apps", "name": "shop",
 			},
-			"attempt": int64(2),
-			"result":  notification.ResultFailed,
-			"reason":  CodeCredentialUseForbidden,
+			"sourceUID":  "source-uid:shop",
+			"attemptUID": "attempt-uid-2",
+			"attempt":    int64(2),
+			"at":         "2026-12-07T09:59:00Z",
+			"result":     notification.ResultFailed,
+			"reason":     CodeCredentialUseForbidden,
 		},
 	}}
 	record, err := recordOf(object)
@@ -140,13 +191,20 @@ func TestRecordOfDecodesAttempt(t *testing.T) {
 		record.Spec.Reason != CodeCredentialUseForbidden {
 		t.Errorf("the record reads %+v", record)
 	}
+	if record.Spec.TriggerUID != "trigger-1" || record.Spec.SourceEventUID != "event-1" ||
+		!slices.Equal(record.Spec.TriggerChannelUIDs, []string{"channel-uid:hooks"}) ||
+		record.Spec.ChannelUID != "channel-uid:hooks" || record.Spec.SubscriptionUID != "subscription-uid:apps" ||
+		record.Spec.SourceUID != "source-uid:shop" || record.Spec.AttemptUID != "attempt-uid-2" ||
+		record.Spec.At.IsZero() {
+		t.Errorf("the record identity is incomplete: %+v", record.Spec)
+	}
 }
 
 // TestEventOfSkipsUndatedEvents verifies an event without an observation time
 // is not invented as a trigger (NOTIFY-C-2).
 func TestEventOfSkipsUndatedEvents(t *testing.T) {
 	object := &unstructured.Unstructured{Object: map[string]any{
-		"metadata": map[string]any{"name": "shop.1"},
+		"metadata": map[string]any{"name": "shop.1", "uid": "event-1"},
 		"involvedObject": map[string]any{
 			"kind": notification.KindApplication, "name": "shop",
 		},
@@ -156,6 +214,21 @@ func TestEventOfSkipsUndatedEvents(t *testing.T) {
 		t.Fatalf("project the event: %v", err)
 	} else if ok {
 		t.Fatalf("an event without a timestamp was projected")
+	}
+}
+
+// TestEventOfSkipsEventsWithoutUID verifies an event without its immutable UID
+// cannot form a trigger key (NOTIFY-C-2).
+func TestEventOfSkipsEventsWithoutUID(t *testing.T) {
+	object := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{
+			"name": "shop.1", "creationTimestamp": "2026-12-07T09:59:00Z",
+		},
+		"involvedObject": map[string]any{"kind": notification.KindApplication, "name": "shop"},
+		"reason":         "Failed",
+	}}
+	if _, ok, err := eventOf(object); err != nil || ok {
+		t.Fatalf("eventOf = ok %v err %v, want skipped", ok, err)
 	}
 }
 
@@ -171,21 +244,24 @@ func TestChannelOfIncludesCredentialRevision(t *testing.T) {
 			"name":            "hooks",
 			"uid":             "channel-uid",
 			"resourceVersion": "17",
+			"generation":      int64(17),
 			"annotations": map[string]any{
-				notification.CredentialRevisionAnnotation: "rev-2",
+				notification.CredentialRevisionAnnotation: "2",
 			},
 		},
 		"spec": map[string]any{
-			"kind":     notification.ChannelKindWebhook,
-			"endpoint": "https://hooks.example.test/notify",
+			"type": "webhook",
+			"configuration": map[string]any{
+				"endpoint": "https://hooks.example.test/notify",
+			},
 		},
 	}}
 	channel, err := channelOf(object)
 	if err != nil {
 		t.Fatalf("project the channel: %v", err)
 	}
-	if channel.ConfigVersion != "17:rev-2" {
-		t.Fatalf("config version = %q, want 17:rev-2", channel.ConfigVersion)
+	if channel.ConfigVersion != "17.2" {
+		t.Fatalf("config version = %q, want 17.2", channel.ConfigVersion)
 	}
 
 	delete(object.Object["metadata"].(map[string]any), "annotations")
@@ -193,8 +269,8 @@ func TestChannelOfIncludesCredentialRevision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("project the channel without a revision: %v", err)
 	}
-	if channel.ConfigVersion != "17" {
-		t.Fatalf("config version without a credential revision = %q, want 17", channel.ConfigVersion)
+	if channel.ConfigVersion != "17.0" {
+		t.Fatalf("config version without a credential revision = %q, want 17.0", channel.ConfigVersion)
 	}
 }
 
@@ -203,13 +279,16 @@ func eventObject(namespace, name, source, reason string) *unstructured.Unstructu
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Event",
-		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"metadata": map[string]any{
+			"name": name, "namespace": namespace,
+			"uid":               namespace + "/" + name,
+			"creationTimestamp": "2026-12-07T09:00:00Z",
+		},
 		"involvedObject": map[string]any{
 			"apiVersion": "kos.tsic.top/v1beta1", "kind": notification.KindApplication,
-			"namespace": namespace, "name": source,
+			"namespace": namespace, "name": source, "uid": "source-uid:" + source,
 		},
 		"reason": reason,
-		"series": map[string]any{"lastObservedTime": "2026-12-07T09:59:00Z"},
 	}}
 }
 

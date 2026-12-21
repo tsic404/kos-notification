@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -93,6 +95,27 @@ func (d *DynamicReader) Channel(ctx context.Context, name string) (notification.
 	return channel, true, nil
 }
 
+// ChannelByUID resolves one channel by its immutable UID for an accepted
+// event's frozen snapshot, even after the subscription stops naming it
+// (NOTIFY-C-2).
+func (d *DynamicReader) ChannelByUID(ctx context.Context, uid string) (notification.Channel, bool, error) {
+	list, err := d.Client.Resource(ChannelResource).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return notification.Channel{}, false, fmt.Errorf("list channels: %w", err)
+	}
+	for index := range list.Items {
+		if string(list.Items[index].GetUID()) != uid {
+			continue
+		}
+		channel, err := channelOf(&list.Items[index])
+		if err != nil {
+			return notification.Channel{}, false, err
+		}
+		return channel, true, nil
+	}
+	return notification.Channel{}, false, nil
+}
+
 // RecentEvents reads the run kernel's recent events one namespace at a time
 // (KOSD-C-64). The backend's read grant is per approved namespace and carries
 // no cluster-wide list, so the adapter asks only for the namespaces the round
@@ -116,17 +139,17 @@ func (d *DynamicReader) RecentEvents(ctx context.Context, namespaces []string) (
 			if err != nil {
 				return nil, err
 			}
-			if ok && !seen[event.Name] {
-				seen[event.Name] = true
+			if ok && !seen[event.UID] {
+				seen[event.UID] = true
 				events = append(events, event)
 			}
 		}
 	}
 	sort.Slice(events, func(left, right int) bool {
-		if !events[left].LastSeen.Equal(events[right].LastSeen) {
-			return events[left].LastSeen.Before(events[right].LastSeen)
+		if !events[left].CreationTimestamp.Equal(events[right].CreationTimestamp) {
+			return events[left].CreationTimestamp.Before(events[right].CreationTimestamp)
 		}
-		return events[left].Name < events[right].Name
+		return events[left].UID < events[right].UID
 	})
 	return events, nil
 }
@@ -160,9 +183,7 @@ func (d *DynamicReader) Records(ctx context.Context, query notification.RecordQu
 		if err != nil {
 			return nil, err
 		}
-		if record.Spec.Channel != query.Channel ||
-			record.Spec.Subscription != query.Subscription ||
-			record.Spec.Source != query.Source {
+		if !recordMatchesQuery(record, query) {
 			continue
 		}
 		records = append(records, record)
@@ -171,12 +192,15 @@ func (d *DynamicReader) Records(ctx context.Context, query notification.RecordQu
 	return records, nil
 }
 
-// CreateRecord writes one attempt's record natively. A name already stored is
-// the same attempt read again, not a second delivery (NOTIFY-C-3).
-func (d *DynamicReader) CreateRecord(ctx context.Context, record notification.Record) error {
+// CreateRecord writes one attempt's record natively, including the
+// controller-internal annotations that carry the frozen targets and attempt
+// phase. It returns the created object with its resourceVersion so the
+// controller can conditionally claim the attempt before sending (NOTIFY-C-3).
+// A name already stored is the same attempt read again, not a second delivery.
+func (d *DynamicReader) CreateRecord(ctx context.Context, record notification.Record) (notification.Record, error) {
 	spec, err := specMap(record.Spec)
 	if err != nil {
-		return fmt.Errorf("encode delivery record %s: %w", record.Name, err)
+		return record, fmt.Errorf("encode delivery record %s: %w", record.Name, err)
 	}
 	object := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": notification.APIGroup + "/" + notification.ObjectVersion,
@@ -184,13 +208,90 @@ func (d *DynamicReader) CreateRecord(ctx context.Context, record notification.Re
 		"metadata":   map[string]any{"name": record.Name},
 		"spec":       spec,
 	}}
-	if _, err := d.Client.Resource(DeliveryRecordResource).Create(ctx, object, metav1.CreateOptions{}); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return notification.ErrRecordExists
-		}
-		return fmt.Errorf("create delivery record %s: %w", record.Name, err)
+	if len(record.Annotations) > 0 {
+		object.SetAnnotations(record.Annotations)
 	}
-	return nil
+	created, err := d.Client.Resource(DeliveryRecordResource).Create(ctx, object, metav1.CreateOptions{})
+	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return record, notification.ErrRecordExists
+		}
+		return record, fmt.Errorf("create delivery record %s: %w", record.Name, err)
+	}
+	stored, err := recordOf(created)
+	if err != nil {
+		return record, err
+	}
+	return stored, nil
+}
+
+// UpdateRecord conditionally updates one attempt record the controller already
+// persisted (NOTIFY-C-2, NOTIFY-C-3). The update keeps existing metadata
+// annotations, submits the caller's resourceVersion, and maps an API conflict
+// to ErrRecordConflict so a stale controller cannot overwrite or claim the
+// attempt.
+func (d *DynamicReader) UpdateRecord(ctx context.Context, record notification.Record) (notification.Record, error) {
+	if record.ResourceVersion == "" {
+		return record, fmt.Errorf("update delivery record %s: %w", record.Name, notification.ErrRecordConflict)
+	}
+	object, err := d.Client.Resource(DeliveryRecordResource).Get(ctx, record.Name, metav1.GetOptions{})
+	if err != nil {
+		return record, fmt.Errorf("read delivery record %s: %w", record.Name, err)
+	}
+	spec, err := specMap(record.Spec)
+	if err != nil {
+		return record, fmt.Errorf("encode delivery record %s: %w", record.Name, err)
+	}
+	annotations := object.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	for key, value := range record.Annotations {
+		annotations[key] = value
+	}
+	object.SetAnnotations(annotations)
+	object.SetResourceVersion(record.ResourceVersion)
+	object.Object["spec"] = spec
+	updated, err := d.Client.Resource(DeliveryRecordResource).Update(ctx, object, metav1.UpdateOptions{})
+	if err != nil {
+		if apierrors.IsConflict(err) {
+			return record, notification.ErrRecordConflict
+		}
+		return record, fmt.Errorf("update delivery record %s: %w", record.Name, err)
+	}
+	stored, err := recordOf(updated)
+	if err != nil {
+		return record, err
+	}
+	return stored, nil
+}
+
+// recordMatchesQuery applies every non-zero criterion of one record query
+// (NOTIFY-C-2, NOTIFY-C-3).
+func recordMatchesQuery(record notification.Record, query notification.RecordQuery) bool {
+	spec := record.Spec
+	if query.TriggerUID != "" && spec.TriggerUID != query.TriggerUID {
+		return false
+	}
+	if query.SourceEventUID != "" && spec.SourceEventUID != query.SourceEventUID {
+		return false
+	}
+	if query.ChannelUID != "" && spec.ChannelUID != query.ChannelUID {
+		return false
+	}
+	if query.Channel != "" && spec.Channel != query.Channel {
+		return false
+	}
+	if query.SubscriptionUID != "" && spec.SubscriptionUID != query.SubscriptionUID {
+		return false
+	}
+	if query.Subscription != "" && spec.Subscription != query.Subscription {
+		return false
+	}
+	if (query.Source != notification.ObjectRef{}) && spec.Source != query.Source {
+		return false
+	}
+	return true
 }
 
 // sourceResource resolves the resource of one observed source object.
@@ -236,50 +337,59 @@ func subscriptionState(object *unstructured.Unstructured) (notification.Subscrip
 	if err != nil {
 		return notification.SubscriptionState{}, fmt.Errorf("decode subscription %s: %w", object.GetName(), err)
 	}
-	createdAt, err := parseTime(object.GetCreationTimestamp().Format(time.RFC3339))
-	if err != nil {
-		createdAt = time.Time{}
-	}
 	return notification.SubscriptionState{
 		Name:      object.GetName(),
+		UID:       string(object.GetUID()),
 		Spec:      spec,
-		CreatedAt: createdAt,
+		CreatedAt: object.GetCreationTimestamp().Time,
 	}, nil
 }
 
 // channelOf projects one stored channel and carries the native identity a
 // credential request names.
 func channelOf(object *unstructured.Unstructured) (notification.Channel, error) {
-	spec, err := decodeSpec[notification.ChannelSpec](object)
-	if err != nil {
-		return notification.Channel{}, fmt.Errorf("decode channel %s: %w", object.GetName(), err)
+	var channel notification.Channel
+	stored, _ := object.Object["spec"].(map[string]any)
+	_, hasType := stored["type"]
+	_, hasConfiguration := stored["configuration"]
+	legacy := stored != nil && !hasType && !hasConfiguration
+	if legacy {
+		kind, _, _ := unstructured.NestedString(object.Object, "spec", "kind")
+		endpoint, _, _ := unstructured.NestedString(object.Object, "spec", "endpoint")
+		channel = notification.ProjectLegacyChannel(object.GetName(), kind, endpoint, false)
+	} else {
+		spec, err := decodeSpec[notification.ChannelSpec](object)
+		if err != nil {
+			return notification.Channel{}, fmt.Errorf("decode channel %s: %w", object.GetName(), err)
+		}
+		channel = notification.ProjectChannel(object.GetName(), spec, false)
 	}
-	channel := notification.ProjectChannel(object.GetName(), spec, false)
 	channel.UID = string(object.GetUID())
-	// The resource version covers destination and configuration changes; the
-	// credential revision covers a credential-only change, which does not touch
-	// the channel specification (NOTIFY-C-10). No writer stamps that annotation
-	// yet: the control-plane channel credential write path must bump it
-	// (open handoff, owner: Vulcan; a channel-credential write API is a design
-	// decision), so until then a credential-only change is not observable in
-	// the config version.
 	channel.ConfigVersion = channelConfigVersion(object)
 	return channel, nil
 }
 
-// channelConfigVersion combines both halves NOTIFY-C-10 requires: the object's
-// resource version and the credential revision the control plane records.
+// channelConfigVersion is NOTIFY-C-10's <generation>.<credentialRevision>:
+// metadata.generation plus the control plane's projected credential revision
+// annotation. Both halves are non-negative decimal integers.
 func channelConfigVersion(object *unstructured.Unstructured) string {
-	version := object.GetResourceVersion()
-	if revision := object.GetAnnotations()[notification.CredentialRevisionAnnotation]; revision != "" {
-		return version + ":" + revision
+	revision := object.GetAnnotations()[notification.CredentialRevisionAnnotation]
+	if revision == "" {
+		revision = "0"
 	}
-	return version
+	return strconv.FormatInt(object.GetGeneration(), 10) + "." + revision
 }
 
 // eventOf projects one core event. Events without an involved object or a
-// timestamp cannot be matched, so they are skipped rather than invented.
+// creationTimestamp cannot be dated by KOSD-C-79, so they are skipped. The
+// event identity is metadata.uid; lastTimestamp, count and series never decide
+// eligibility (NOTIFY-C-2).
 func eventOf(object *unstructured.Unstructured) (notification.Event, bool, error) {
+	uid := string(object.GetUID())
+	creation := object.GetCreationTimestamp().Time
+	if uid == "" || creation.IsZero() {
+		return notification.Event{}, false, nil
+	}
 	involved, found, err := unstructured.NestedMap(object.Object, "involvedObject")
 	if err != nil || !found {
 		return notification.Event{}, false, err
@@ -289,6 +399,7 @@ func eventOf(object *unstructured.Unstructured) (notification.Event, bool, error
 	if kind == "" || name == "" {
 		return notification.Event{}, false, nil
 	}
+	sourceUID, _, _ := unstructured.NestedString(involved, "uid")
 	apiVersion, _, _ := unstructured.NestedString(involved, "apiVersion")
 	namespace, _, _ := unstructured.NestedString(involved, "namespace")
 	group := apiGroup(apiVersion)
@@ -296,51 +407,21 @@ func eventOf(object *unstructured.Unstructured) (notification.Event, bool, error
 		group = ""
 	}
 	reason, _, _ := unstructured.NestedString(object.Object, "reason")
-	lastSeen := eventLastSeen(object)
-	if lastSeen.IsZero() {
-		return notification.Event{}, false, nil
-	}
 	eventName := object.GetName()
 	if eventNamespace := object.GetNamespace(); eventNamespace != "" {
 		eventName = eventNamespace + "/" + eventName
 	}
 	return notification.Event{
-		Name: eventName,
+		UID:             uid,
+		ResourceVersion: object.GetResourceVersion(),
+		Name:            eventName,
 		Source: notification.ObjectRef{
 			APIGroup: group, Kind: kind, Namespace: namespace, Name: name,
 		},
-		Reason:   reason,
-		LastSeen: lastSeen,
+		SourceUID:         sourceUID,
+		Reason:            reason,
+		CreationTimestamp: creation,
 	}, true, nil
-}
-
-// eventLastSeen reads the newest observation the event carries. The series
-// field is the current one; the older timestamps keep an event readable when a
-// producer writes only them.
-func eventLastSeen(object *unstructured.Unstructured) time.Time {
-	candidates := []string{}
-	if series, found, _ := unstructured.NestedMap(object.Object, "series"); found {
-		if value, ok := series["lastObservedTime"].(string); ok {
-			candidates = append(candidates, value)
-		}
-	}
-	for _, key := range []string{"lastTimestamp", "eventTime"} {
-		if value, found, _ := unstructured.NestedString(object.Object, key); found && value != "" {
-			candidates = append(candidates, value)
-		}
-	}
-	candidates = append(candidates, object.GetCreationTimestamp().Format(time.RFC3339))
-	newest := time.Time{}
-	for _, candidate := range candidates {
-		parsed, err := parseTime(candidate)
-		if err != nil {
-			continue
-		}
-		if parsed.After(newest) {
-			newest = parsed
-		}
-	}
-	return newest
 }
 
 // objectStateOf projects one object's status conditions.
@@ -365,7 +446,10 @@ func objectStateOf(object *unstructured.Unstructured, ref notification.ObjectRef
 			return notification.ObjectState{}, false, fmt.Errorf("decode the state of %s: %w", ref, err)
 		}
 	}
-	state := notification.ObjectState{Ref: ref, Conditions: make([]notification.Condition, 0, len(stored.Conditions))}
+	state := notification.ObjectState{
+		Ref: ref, UID: string(object.GetUID()),
+		Conditions: make([]notification.Condition, 0, len(stored.Conditions)),
+	}
 	for _, item := range stored.Conditions {
 		transition, err := parseTime(item.LastTransitionTime)
 		if err != nil {
@@ -384,7 +468,16 @@ func recordOf(object *unstructured.Unstructured) (notification.Record, error) {
 	if err != nil {
 		return notification.Record{}, fmt.Errorf("decode delivery record %s: %w", object.GetName(), err)
 	}
-	return notification.Record{Name: object.GetName(), Spec: spec}, nil
+	annotations := object.GetAnnotations()
+	if annotations != nil {
+		annotations = maps.Clone(annotations)
+	}
+	return notification.Record{
+		Name:            object.GetName(),
+		Spec:            spec,
+		ResourceVersion: object.GetResourceVersion(),
+		Annotations:     annotations,
+	}, nil
 }
 
 // decodeSpec decodes one object's spec into the product type.

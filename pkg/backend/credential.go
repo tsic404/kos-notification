@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/tsic404/kos-notification/pkg/notification"
 )
 
 // CredentialUsePath is the control plane's private credential-delivery entry
@@ -100,11 +102,18 @@ func NewCredentialUseClient(baseURL string, tlsConfig *tls.Config) (*CredentialU
 	if tlsConfig == nil {
 		return nil, fmt.Errorf("notification backend: the control plane client needs mTLS configuration")
 	}
+	config := tlsConfig.Clone()
+	if config.MinVersion < tls.VersionTLS12 {
+		config.MinVersion = tls.VersionTLS12
+	}
 	return &CredentialUseClient{
 		baseURL: strings.TrimRight(parsed.String(), "/"),
 		http: &http.Client{
 			Timeout:   CredentialUseTimeout,
-			Transport: &http.Transport{TLSClientConfig: tlsConfig.Clone()},
+			Transport: &http.Transport{Proxy: nil, TLSClientConfig: config},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}, nil
 }
@@ -113,7 +122,8 @@ func NewCredentialUseClient(baseURL string, tlsConfig *tls.Config) (*CredentialU
 // the request before the caller can send anything (NOTIFY-C-11, KOSD-C-114).
 func (c *CredentialUseClient) Use(ctx context.Context, request CredentialUseRequest) (CredentialUseResult, error) {
 	if strings.TrimSpace(request.AttemptID) == "" || strings.TrimSpace(request.ChannelUID) == "" ||
-		strings.TrimSpace(request.ConfigVersion) == "" || strings.TrimSpace(request.Destination) == "" {
+		strings.TrimSpace(request.ConfigVersion) == "" || strings.TrimSpace(request.Destination) == "" ||
+		!notification.ValidConfigVersion(request.ConfigVersion) {
 		return CredentialUseResult{}, &CredentialError{Code: CodeCredentialRequestInvalid}
 	}
 	encoded, err := json.Marshal(request)
@@ -140,13 +150,49 @@ func (c *CredentialUseClient) Use(ctx context.Context, request CredentialUseRequ
 	if response.StatusCode != http.StatusOK {
 		return CredentialUseResult{}, credentialFailure(response.StatusCode, body)
 	}
-	if !strings.Contains(response.Header.Get("Cache-Control"), "no-store") {
+	if !hasNoStoreDirective(response.Header.Values("Cache-Control")) {
 		return CredentialUseResult{}, &CredentialError{
 			Code: CodeCredentialUseUnavailable, StatusCode: response.StatusCode,
 			cause: fmt.Errorf("the credential answer is not marked no-store"),
 		}
 	}
 	return decodeCredentialResult(request, body)
+}
+
+// hasNoStoreDirective reports whether a Cache-Control header carries the
+// standalone no-store directive (case-insensitive), rather than merely a value
+// or directive name that contains those bytes (KOSD-C-114).
+func hasNoStoreDirective(values []string) bool {
+	for _, value := range values {
+		for _, directive := range splitCacheDirectives(value) {
+			name, _, hasValue := strings.Cut(strings.TrimSpace(directive), "=")
+			if !hasValue && strings.EqualFold(strings.TrimSpace(name), "no-store") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// splitCacheDirectives splits one Cache-Control value on commas that are not
+// inside a quoted-string argument.
+func splitCacheDirectives(value string) []string {
+	parts := make([]string, 0, 2)
+	start, quoted, escaped := 0, false, false
+	for index := 0; index < len(value); index++ {
+		switch {
+		case escaped:
+			escaped = false
+		case quoted && value[index] == '\\':
+			escaped = true
+		case value[index] == '"':
+			quoted = !quoted
+		case value[index] == ',' && !quoted:
+			parts = append(parts, value[start:index])
+			start = index + 1
+		}
+	}
+	return append(parts, value[start:])
 }
 
 // decodeCredentialResult validates the four echoed fields, the expiry, and the
@@ -206,7 +252,9 @@ func credentialFailure(status int, body []byte) error {
 	case http.StatusBadRequest:
 		code = CodeCredentialRequestInvalid
 	case http.StatusUnprocessableEntity:
-		code = CodeChannelCredentialMissing
+		if sent == CodeChannelCredentialMissing {
+			code = CodeChannelCredentialMissing
+		}
 	case http.StatusServiceUnavailable:
 		code = CodeCredentialUseUnavailable
 	case http.StatusConflict:

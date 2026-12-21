@@ -4,7 +4,11 @@
 
 ## 建立渠道
 
-渠道是集群作用域对象，只允许 Owner 写。凭据作为渠道配置的一部分提交；控制面剥离并另存凭据，通用对象读取返回不含凭据值的对象，通知页只显示是否已设置。
+渠道是集群作用域对象，只允许 Owner 写。`spec` 是封闭对象，只接受 `type` 和 `configuration`；契约规定的凭据字段是 `configuration.bearerToken`，由产品写路径剥离并另存凭据；经该写路径保存时读回对象不含凭据值，通知页只显示是否已设置。当前正式写入口尚未接通，该保证不适用于经通用写入口直接写入的嵌套字段（见下）。
+
+> **当前安装的正式写入口尚未接通新凭据字段的剥离。** 当前 `kosd` 的通用对象写入口（`POST /api/v1/resources/Channel`）只剥离旧字段 `spec.credential`，不调用本仓的产品写路径，因此不会剥离嵌套的 `spec.configuration.bearerToken`，也不执行本仓的产品字段校验。在 `kosd` 正式接通前，**不要在当前安装上通过该字段提交真实凭据**；本仓写路径的拒绝对照、保留/清除/替换规则和“凭据不落对象”只在单测与隔离夹具中验证，不能当作正式入口的证据。正式入口接通后，需在正式入口重新验证拒绝码、读回与秘密不落对象（`NOTIFY-C-1`、`NOTIFY-C-5`）。
+
+以下 JSON 只示意 `NOTIFY-C-1` 的封闭字段形状，不是当前安装可用的凭据提交入口：
 
 ```json
 {
@@ -12,20 +16,22 @@
   "kind": "Channel",
   "metadata": {"name": "one-off-receiver"},
   "spec": {
-    "kind": "webhook",
-    "endpoint": "https://receiver.example/hook",
-    "credential": "{\"token\":\"<一次性凭据>\"}"
+    "type": "webhook",
+    "configuration": {
+      "endpoint": "https://receiver.example/hook",
+      "bearerToken": "<契约示意占位符；当前正式入口未接通，勿填真实凭据>"
+    }
   }
 }
 ```
 
-`POST /api/v1/resources/Channel` 返回 `202` 与对象引用。`credential` 必须是一个 JSON 对象字符串；写入成功后它不会留在渠道对象里，控制面把它写入凭据存储，并在对象上保留一个随凭据变化的修订摘要。通用对象 GET 返回该对象（无凭据值，也没有 `credentialSet`）；`credentialSet` 只出现在通知页的渠道项里。
+按 `NOTIFY-C-1` 契约，`endpoint` 必须是公网 HTTPS URI（DNS 名、端口省略或为 `443`、无用户信息/查询/片段、无 IP 字面量）；`bearerToken` 为 1–2048 字节的 RFC 6750 token 字符，也可提交 `null` 清除。修改时原 endpoint 不变且省略 token 保留原凭据，endpoint 改变且省略 token 清除原凭据；最终配置的任一路径段不得等于最终 token。写入前按最终配置整体校验，失败不部分保存。这些规则由本仓产品写路径 `Writers` 实现，当前正式入口不调用它，正式入口上的保存与拒绝行为待上游接通后验证。
 
-当前唯一支持的渠道类型是 `webhook`；产品写路径拒绝其他类型，页面不提供创建入口。通用对象路由只特判 `Channel` 的凭据处理，不调用产品其余字段校验（见 [reference.md](../reference.md#跨仓接口落差)）。
+唯一支持的渠道类型是 `webhook`，创建入口只列 `webhook`；未支持类型以 `channel_type_unsupported` 拒绝，缺必填、非法值、未知字段分别以 `channel_field_required`、`channel_field_invalid`、`channel_field_unknown` 拒绝并标出字段。上述拒绝码由本仓产品写路径给出，当前 `kosd` 通用对象写入口不调用它，正式安装上的字段校验与凭据剥离一并待上游接通。既有 `spec.kind`/`spec.endpoint` 形状保留可读，但不迁移、不发送；需新建合规渠道并修改订阅目标（同样须待上游接通后再提交真实凭据）。
 
 ## 建立订阅
 
-订阅选择来源对象、原因集合和目标渠道，至少一个渠道。来源的命名空间必须已被安装批准。
+订阅选择来源对象、原因集合和目标渠道；目标集合可为空，空集合读回为空且不产生投递尝试或记录。来源的命名空间必须已被安装批准。
 
 ```json
 {
@@ -44,26 +50,27 @@
 
 ## 触发一轮投递
 
-当前没有受支持的“新事件自动投递”入口。控制器声明的 `observes` 只有 `Channel` 与 `Subscription`，未观察内核 `Event`；新事件不会单独启动一轮。控制器同时 `manages: DeliveryRecord`，渠道/订阅变更以及受管记录变化等调和来源仍可能启动一轮；这些都不是新事件触发的用户入口。一轮只处理当时读到的匹配输入：
+控制器按 `NOTIFY-C-2` 设计观察核心 `Event` 并自动触发新一轮；当前包声明的 `observes` 仍只有 `Channel` 与 `Subscription`，因为已发布的 `kos-sdk` 声明校验仍拒绝空组 `{"group":"","kind":"Event"}`，且 `kosd` 尚未实现核心事件观察投递。在该跨仓缺口修复前，新事件不会单独启动一轮；手工调用控制器 `/reconcile` 不是用户入口。
 
-- 事件按来源对象、订阅的原因列表（空列表接受所有原因）与发生时刻判定；时刻必须在最近一小时内，且不早于订阅建立时刻。
-- 状态变化按来源对象、非空条件与最近跃迁时刻判定，不看原因列表。
-- 没有匹配输入时，本轮不产生尝试，也不写失败记录。
+一轮只处理当时读到的匹配输入：
 
-因此这条路径不能证明新事件会启动一轮；若其它调和轮次恰好读到该事件，仍可能产生 `Delivered`。只有在排除其它调和轮次时，“无记录”才可以作为观察。本仓隔离自测中的投递是用控制面私有客户端手工调用控制器 `/reconcile` 得到的，不是用户可用入口。若一轮被触发且存在匹配事件，接收端会收到：
+- 事件按来源对象与原因匹配；创建时间必须不早于订阅建立时间，且受理时满足 `0 ≤ 当前时间 - creationTimestamp < 1 小时`。同 UID 更新不延长窗口。
+- 非空目标集合首次受理事件时建立 `triggerUID`（`(sourceEventUID, subscriptionUID)` 的 SHA-256）并冻结目标渠道 UID 快照；之后加渠道不加入已有触发。空集合不受理、不留标记；窗口内变为非空后，同 UID 新版本可受理。
+- 状态变化在条件出现或取值变化时触发一次；同一状态重复调和不重复触发。
+- 没有匹配输入、空目标或未匹配时，本轮不产生尝试，也不写失败记录。
+
+匹配触发后，每个目标渠道的首次尝试先持久化 `Pending` 记录，再执行发送。接收端收到的请求体只含两个非空字符串：
 
 ```json
 {
-  "subscription": "one-off-subscription",
-  "channel": "one-off-receiver",
-  "source": {"kind": "Pod", "namespace": "default", "name": "probe"},
-  "kind": "Event",
-  "reason": "Probe",
-  "at": "…"
+  "triggerUID": "…",
+  "sourceUID": "…"
 }
 ```
 
-投递请求带 `Authorization: Bearer <凭据>`；接收端返回 2xx 即成功，其他状态记为失败并保留原因。每次尝试写一条 `DeliveryRecord`；失败按有界重试（默认三次），到上限后保留最后一次原因并停止。
+发送前每次重新解析目的地的全部 A/AAAA 结果，按锁定的 IANA 特殊用途地址表检查；任一地址越界记 `webhook_destination_forbidden`，解析失败记 `webhook_transport_failed`，TLS 校验失败记 `webhook_tls_failed`，这些路径不发起 HTTP 请求。投递不跟随重定向；HTTP 非 2xx 记 `webhook_http_rejected`。请求带 `Authorization: Bearer <凭据>`；接收端返回 2xx 即成功。每次尝试写一条 `DeliveryRecord`，失败按有界重试（默认三次），到上限后保留最后一次原因并停止。
+
+记录含 `triggerUID`、`sourceEventUID`（事件触发）、`triggerChannelUIDs`（事件触发的排序去重快照）、来源/订阅/渠道/尝试 UID、尝试序号、发生时间、结果与失败原因。凭据失败原因取控制面响应码（如 `credential_use_forbidden`、`credential_target_mismatch`、`channel_credential_missing`）或 `credential_transport_failed`、`credential_attempt_expired`。
 
 ## 读取投递记录
 

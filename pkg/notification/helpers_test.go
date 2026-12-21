@@ -4,6 +4,8 @@ package notification_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"github.com/tsic404/kos-notification/internal/harness"
@@ -21,13 +23,13 @@ import (
 // channels a case scripted, so a case observes sends and failures at the
 // product's sender boundary instead of over a socket.
 type sender struct {
-	mutex                 sync.Mutex
-	attempts              []sendAttempt
-	failures              map[string]error
-	sequences             map[string][]error
-	next                  map[string]int
-	subscriptionSequences map[string][]error
-	subscriptionNext      map[string]int
+	mutex            sync.Mutex
+	attempts         []sendAttempt
+	failures         map[string]error
+	sequences        map[string][]error
+	next             map[string]int
+	triggerSequences map[string][]error
+	triggerNext      map[string]int
 }
 
 // sendAttempt is one delivery the controller asked the sender to make.
@@ -41,11 +43,11 @@ type sendAttempt struct {
 // newSender returns an empty recorder.
 func newSender() *sender {
 	return &sender{
-		failures:              map[string]error{},
-		sequences:             map[string][]error{},
-		next:                  map[string]int{},
-		subscriptionSequences: map[string][]error{},
-		subscriptionNext:      map[string]int{},
+		failures:         map[string]error{},
+		sequences:        map[string][]error{},
+		next:             map[string]int{},
+		triggerSequences: map[string][]error{},
+		triggerNext:      map[string]int{},
 	}
 }
 
@@ -65,14 +67,13 @@ func (s *sender) failChannelInOrder(name string, errs ...error) {
 	delete(s.failures, name)
 }
 
-// failChannelForSubscription makes one subscription's deliveries to one channel
-// fail with each error in turn, so two subscriptions sharing a channel keep
-// their own attempt sequences while the subscription's other channels are
-// unaffected.
-func (s *sender) failChannelForSubscription(channel, subscription string, errs ...error) {
+// failTriggerChannelInOrder makes one trigger's deliveries to one channel fail
+// with each error in turn. Two subscriptions sharing a channel have different
+// trigger UIDs, so each keeps its own attempt sequence.
+func (s *sender) failTriggerChannelInOrder(triggerUID, channel string, errs ...error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.subscriptionSequences[channel+"\x00"+subscription] = append([]error(nil), errs...)
+	s.triggerSequences[triggerUID+"\x00"+channel] = append([]error(nil), errs...)
 }
 
 // Send records the attempt and returns the scripted failure.
@@ -87,13 +88,13 @@ func (s *sender) Send(_ context.Context, channel notification.Channel, secret st
 		}
 		s.next[channel.Name] = index + 1
 	}
-	key := channel.Name + "\x00" + message.Subscription
-	if sequence := s.subscriptionSequences[key]; len(sequence) > 0 {
-		index := s.subscriptionNext[key]
+	key := message.TriggerUID + "\x00" + channel.Name
+	if sequence := s.triggerSequences[key]; len(sequence) > 0 {
+		index := s.triggerNext[key]
 		if index < len(sequence) {
 			err = sequence[index]
 		}
-		s.subscriptionNext[key] = index + 1
+		s.triggerNext[key] = index + 1
 	}
 	s.attempts = append(s.attempts, sendAttempt{
 		Channel: channel.Name, Secret: secret, Message: message, Err: err,
@@ -114,18 +115,55 @@ func (s *sender) attemptsFor(channel string) []sendAttempt {
 	return attempts
 }
 
-// attemptsForSubscription returns the attempts made to one channel for one
-// subscription, in order.
-func (s *sender) attemptsForSubscription(channel, subscription string) []sendAttempt {
+// attemptsForTrigger returns the attempts made for one trigger, in order.
+func (s *sender) attemptsForTrigger(triggerUID string) []sendAttempt {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	attempts := []sendAttempt{}
 	for _, attempt := range s.attempts {
-		if attempt.Channel == channel && attempt.Message.Subscription == subscription {
+		if attempt.Message.TriggerUID == triggerUID {
 			attempts = append(attempts, attempt)
 		}
 	}
 	return attempts
+}
+
+// attemptsForTriggerChannel returns the attempts made for one trigger to one
+// channel, in order.
+func (s *sender) attemptsForTriggerChannel(triggerUID, channel string) []sendAttempt {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	attempts := []sendAttempt{}
+	for _, attempt := range s.attempts {
+		if attempt.Message.TriggerUID == triggerUID && attempt.Channel == channel {
+			attempts = append(attempts, attempt)
+		}
+	}
+	return attempts
+}
+
+// expectedTriggerUID computes NOTIFY-C-2's trigger UID independently of the
+// implementation: both UTF-8 strings length-prefixed with a 32-bit big-endian
+// length, concatenated, then SHA-256 in lowercase hex.
+func expectedTriggerUID(sourceEventUID, subscriptionUID string) string {
+	digest := sha256.New()
+	for _, value := range []string{sourceEventUID, subscriptionUID} {
+		var length [4]byte
+		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+		digest.Write(length[:])
+		digest.Write([]byte(value))
+	}
+	return hexLower(digest.Sum(nil))
+}
+
+// hexLower renders bytes as lowercase hexadecimal.
+func hexLower(raw []byte) string {
+	const digits = "0123456789abcdef"
+	out := make([]byte, 0, len(raw)*2)
+	for _, value := range raw {
+		out = append(out, digits[value>>4], digits[value&0x0f])
+	}
+	return string(out)
 }
 
 // Hits returns how many deliveries one channel accepted.
@@ -180,13 +218,13 @@ func listedChannelKinds(t *testing.T) []string {
 	if !ok {
 		t.Fatalf("the channel structure declares no properties")
 	}
-	kind, ok := properties["kind"].(map[string]any)
+	kind, ok := properties["type"].(map[string]any)
 	if !ok {
-		t.Fatalf("the channel structure declares no kind")
+		t.Fatalf("the channel structure declares no type")
 	}
 	values, ok := kind["enum"].([]any)
 	if !ok {
-		t.Fatalf("the channel kind carries no type list")
+		t.Fatalf("the channel type carries no enum list")
 	}
 	kinds := make([]string, 0, len(values))
 	for _, value := range values {

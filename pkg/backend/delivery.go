@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
-	"strconv"
+	"net"
 	"time"
 
 	"github.com/tsic404/kos-notification/pkg/notification"
@@ -33,12 +34,17 @@ func NewChannelCredentials(client *CredentialUseClient) (*ChannelCredentials, er
 }
 
 // Grant requests one attempt's credential from the control plane
-// (KOSD-C-112, KOSD-C-114).
+// (KOSD-C-112, KOSD-C-114). It names metadata.uid, the projected
+// <generation>.<credentialRevision> and the original endpoint string
+// (NOTIFY-C-10).
 func (c *ChannelCredentials) Grant(ctx context.Context, channel notification.Channel) (notification.CredentialGrant, bool, error) {
-	if channel.UID == "" || channel.ConfigVersion == "" || channel.Endpoint == "" {
+	if !channel.Deliverable() {
+		return notification.CredentialGrant{}, false, &CredentialError{Code: CodeCredentialChannelNotDeliverable}
+	}
+	if channel.UID == "" || channel.Endpoint == "" || !notification.ValidConfigVersion(channel.ConfigVersion) {
 		return notification.CredentialGrant{}, false, &CredentialError{
 			Code:  CodeCredentialRequestInvalid,
-			cause: fmt.Errorf("channel %s carries no uid, config version, or destination", channel.Name),
+			cause: fmt.Errorf("channel %s carries no uid, valid config version, or destination", channel.Name),
 		}
 	}
 	attemptID, err := c.newAttemptID()
@@ -86,55 +92,58 @@ func randomAttemptID() (string, error) {
 }
 
 // WebhookSender sends one message under one credential grant. It reuses the
-// product's webhook sender, refuses a grant that expired before the send, and
-// never follows a redirect (NOTIFY-C-11).
+// product's hardened webhook sender, refuses a grant that expired or names
+// another destination before the send, and never follows a redirect
+// (NOTIFY-C-11, NOTIFY-ADR-001).
 type WebhookSender struct {
-	// Transport is the base transport; nil uses the default.
-	Transport http.RoundTripper
+	// Resolver resolves the destination's A/AAAA records; nil uses the system
+	// resolver.
+	Resolver notification.IPResolver
+	// DialContext dials a verified address; nil uses a bounded net.Dialer.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// RootCAs verifies the destination certificate; nil uses system roots.
+	RootCAs *x509.CertPool
 	// Now supplies the current time; defaults to time.Now.
 	Now func() time.Time
 }
 
 // Send posts one message with the plain secret; the backend uses SendGrant.
 func (s WebhookSender) Send(ctx context.Context, channel notification.Channel, secret string, message notification.Message) error {
-	return notification.Webhook{Client: s.client(&exchange{})}.Send(ctx, channel, secret, message)
+	return s.webhook().Send(ctx, channel, secret, message)
 }
 
-// SendGrant checks the grant, sends once to the approved destination, and maps
-// a failure to the code the attempt record carries (NOTIFY-C-12).
+// SendGrant checks the grant, sends once to the approved destination, and
+// returns a failure carrying the stable record reason (NOTIFY-C-12).
 func (s WebhookSender) SendGrant(ctx context.Context, channel notification.Channel, grant notification.CredentialGrant, message notification.Message) error {
-	if grant.Destination == "" {
+	if grant.Destination == "" || grant.Destination != channel.Endpoint {
 		return &AttemptError{Code: CodeCredentialTargetMismatch}
 	}
 	if !grant.ExpiresAt.IsZero() && !s.now().Before(grant.ExpiresAt) {
 		return &AttemptError{Code: CodeCredentialAttemptExpired}
 	}
-	target := channel
-	target.Endpoint = grant.Destination
-	observed := &exchange{}
-	err := notification.Webhook{Client: s.client(observed)}.Send(ctx, target, grant.Secret, message)
+	webhook := s.webhook()
+	// The deadline travels with the send, so an authorization that lapses
+	// while DNS, dialing or TLS runs stops before the request is written
+	// (NOTIFY-C-11).
+	webhook.NotAfter = grant.ExpiresAt
+	webhook.Now = s.Now
+	err := webhook.Send(ctx, channel, grant.Secret, message)
 	if err == nil {
 		return nil
 	}
-	if !observed.responded {
-		return &AttemptError{Code: CodeCredentialTransportFailed, cause: err}
+	var sendErr *notification.SendError
+	if errors.As(err, &sendErr) && sendErr.Reason() == notification.ReasonCredentialAttemptExpired {
+		return &AttemptError{Code: CodeCredentialAttemptExpired}
 	}
-	return &AttemptError{Code: strconv.Itoa(observed.status), cause: err}
+	return err
 }
 
-// client bounds one send and refuses redirects: a redirect is a response the
-// attempt records, not a second destination to follow (NOTIFY-C-11).
-func (s WebhookSender) client(observed *exchange) *http.Client {
-	base := s.Transport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	return &http.Client{
-		Timeout: notification.DeliveryTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-		Transport: &recordingTransport{base: base, exchange: observed},
+// webhook builds the product sender with the injected transport hooks.
+func (s WebhookSender) webhook() notification.Webhook {
+	return notification.Webhook{
+		Resolver:    s.Resolver,
+		DialContext: s.DialContext,
+		RootCAs:     s.RootCAs,
 	}
 }
 
@@ -146,32 +155,9 @@ func (s WebhookSender) now() time.Time {
 	return time.Now()
 }
 
-// exchange records whether the destination answered and with which status, so
-// a transport failure and a response code stay distinguishable.
-type exchange struct {
-	responded bool
-	status    int
-}
-
-// recordingTransport observes one request's response.
-type recordingTransport struct {
-	base     http.RoundTripper
-	exchange *exchange
-}
-
-// RoundTrip forwards one request and records the response.
-func (t *recordingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	response, err := t.base.RoundTrip(request)
-	if response != nil {
-		t.exchange.responded = true
-		t.exchange.status = response.StatusCode
-	}
-	return response, err
-}
-
-// AttemptError is one failed send. Reason is the stable record code: the
-// response status, credential_transport_failed, or credential_attempt_expired
-// (NOTIFY-C-12).
+// AttemptError is one failed send. Reason is the stable record code: a
+// credential refusal, credential_attempt_expired, or the webhook reason the
+// product sender produced (NOTIFY-C-12).
 type AttemptError struct {
 	Code  string
 	cause error
@@ -193,39 +179,31 @@ func (e *AttemptError) Reason() string { return e.Code }
 func (e *AttemptError) Unwrap() error { return e.cause }
 
 // bearerToken reads the webhook channel's token from the credential response.
-// The credential stays opaque to the delivery path: the channel type alone
-// names the field it uses.
+// NOTIFY-C-10 fixes the success shape to exactly {"bearerToken":"..."}; no
+// other shape or extra field is accepted.
 func bearerToken(credential json.RawMessage) (string, error) {
 	trimmed := bytes.TrimSpace(credential)
-	if len(trimmed) == 0 {
-		return "", credentialShapeError()
-	}
-	if trimmed[0] == '"' {
-		var token string
-		if err := json.Unmarshal(trimmed, &token); err != nil || token == "" {
-			return "", credentialShapeError()
-		}
-		return token, nil
-	}
-	if trimmed[0] != '{' {
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return "", credentialShapeError()
 	}
 	fields := map[string]json.RawMessage{}
-	if err := json.Unmarshal(trimmed, &fields); err != nil {
+	if err := json.Unmarshal(trimmed, &fields); err != nil || len(fields) != 1 {
 		return "", credentialShapeError()
 	}
-	for _, name := range []string{"token", "secret", "value"} {
-		raw, found := fields[name]
-		if !found {
-			continue
-		}
-		var token string
-		if err := json.Unmarshal(raw, &token); err != nil || token == "" {
-			continue
-		}
-		return token, nil
+	raw, ok := fields["bearerToken"]
+	if !ok {
+		return "", credentialShapeError()
 	}
-	return "", credentialShapeError()
+	var token string
+	if err := json.Unmarshal(raw, &token); err != nil || token == "" || len(token) > 2048 {
+		return "", credentialShapeError()
+	}
+	for index := 0; index < len(token); index++ {
+		if token[index] <= 0x20 || token[index] >= 0x7f {
+			return "", credentialShapeError()
+		}
+	}
+	return token, nil
 }
 
 // credentialShapeError reports a credential object the webhook kind cannot use,
@@ -233,6 +211,6 @@ func bearerToken(credential json.RawMessage) (string, error) {
 func credentialShapeError() error {
 	return &CredentialError{
 		Code:  CodeCredentialRequestInvalid,
-		cause: fmt.Errorf("the webhook credential object carries no token"),
+		cause: fmt.Errorf("the webhook credential object is not {\"bearerToken\": \"...\"}"),
 	}
 }

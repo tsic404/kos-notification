@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -30,6 +31,7 @@ type ControlPlane struct {
 	states        map[notification.ObjectRef]notification.ObjectState
 	sources       map[notification.ObjectRef]notification.Source
 	records       []notification.Record
+	recordVersion uint64
 }
 
 // NewControlPlane returns an empty control plane.
@@ -69,6 +71,12 @@ func (c *ControlPlane) ControllerWithSender(now time.Time, sender notification.S
 func (c *ControlPlane) AddEvent(event notification.Event) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	if event.UID == "" && event.Name != "" {
+		event.UID = "event-uid:" + event.Name
+	}
+	if event.SourceUID == "" && event.Source.Name != "" {
+		event.SourceUID = "source-uid:" + event.Source.Name
+	}
 	c.events = append(c.events, event)
 }
 
@@ -77,7 +85,24 @@ func (c *ControlPlane) AddEvent(event notification.Event) {
 func (c *ControlPlane) AddChannel(name string, spec notification.ChannelSpec, credential string) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.channels[name] = notification.ProjectChannel(name, spec, credential != "")
+	channel := notification.ProjectChannel(name, spec, credential != "")
+	channel.UID = "channel-uid:" + name
+	c.channels[name] = channel
+	if credential == "" {
+		delete(c.secrets, name)
+		return
+	}
+	c.secrets[name] = credential
+}
+
+// AddLegacyChannel stores a retained spec.kind/spec.endpoint channel; it is
+// readable and is never delivered (NOTIFY-C-1, ADR-001).
+func (c *ControlPlane) AddLegacyChannel(name, kind, endpoint, credential string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	channel := notification.ProjectLegacyChannel(name, kind, endpoint, credential != "")
+	channel.UID = "channel-uid:" + name
+	c.channels[name] = channel
 	if credential == "" {
 		delete(c.secrets, name)
 		return
@@ -89,7 +114,9 @@ func (c *ControlPlane) AddChannel(name string, spec notification.ChannelSpec, cr
 func (c *ControlPlane) AddSubscription(name string, spec notification.SubscriptionSpec, createdAt time.Time) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.subscriptions[name] = notification.SubscriptionState{Name: name, Spec: spec, CreatedAt: createdAt}
+	c.subscriptions[name] = notification.SubscriptionState{
+		Name: name, UID: "subscription-uid:" + name, Spec: spec, CreatedAt: createdAt,
+	}
 }
 
 // RemoveSubscription deletes one subscription; a deleted subscription owes no
@@ -146,7 +173,10 @@ func (c *ControlPlane) Source(_ context.Context, ref notification.ObjectRef) (no
 func (c *ControlPlane) SetObjectState(ref notification.ObjectRef, conditions []notification.Condition) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.states[ref] = notification.ObjectState{Ref: ref, Conditions: append([]notification.Condition(nil), conditions...)}
+	c.states[ref] = notification.ObjectState{
+		Ref: ref, UID: "source-uid:" + ref.Name,
+		Conditions: append([]notification.Condition(nil), conditions...),
+	}
 }
 
 // StoredRecords returns the delivery records the controller wrote, oldest
@@ -154,7 +184,11 @@ func (c *ControlPlane) SetObjectState(ref notification.ObjectRef, conditions []n
 func (c *ControlPlane) StoredRecords() []notification.Record {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return append([]notification.Record(nil), c.records...)
+	records := make([]notification.Record, 0, len(c.records))
+	for _, record := range c.records {
+		records = append(records, copyRecord(record))
+	}
+	return records
 }
 
 // Subscriptions lists the established subscriptions by name.
@@ -175,6 +209,18 @@ func (c *ControlPlane) Channel(_ context.Context, name string) (notification.Cha
 	defer c.mutex.Unlock()
 	channel, found := c.channels[name]
 	return channel, found, nil
+}
+
+// ChannelByUID reads one configured channel by its immutable UID.
+func (c *ControlPlane) ChannelByUID(_ context.Context, uid string) (notification.Channel, bool, error) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for _, channel := range c.channels {
+		if channel.UID == uid {
+			return channel, true, nil
+		}
+	}
+	return notification.Channel{}, false, nil
 }
 
 // RecentEvents returns the run kernel's recent events for the namespaces the
@@ -214,12 +260,16 @@ func (c *ControlPlane) Records(_ context.Context, query notification.RecordQuery
 	defer c.mutex.Unlock()
 	records := []notification.Record{}
 	for _, record := range c.records {
-		if record.Spec.Channel != query.Channel ||
-			record.Spec.Subscription != query.Subscription ||
-			record.Spec.Source != query.Source {
+		if query.TriggerUID != "" && record.Spec.TriggerUID != query.TriggerUID ||
+			query.SourceEventUID != "" && record.Spec.SourceEventUID != query.SourceEventUID ||
+			query.ChannelUID != "" && record.Spec.ChannelUID != query.ChannelUID ||
+			query.Channel != "" && record.Spec.Channel != query.Channel ||
+			query.SubscriptionUID != "" && record.Spec.SubscriptionUID != query.SubscriptionUID ||
+			query.Subscription != "" && record.Spec.Subscription != query.Subscription ||
+			query.Source != (notification.ObjectRef{}) && record.Spec.Source != query.Source {
 			continue
 		}
-		records = append(records, record)
+		records = append(records, copyRecord(record))
 	}
 	return records, nil
 }
@@ -234,7 +284,7 @@ func (c *ControlPlane) RecordsOf(_ context.Context, source notification.ObjectRe
 		if record.Spec.Source != source {
 			continue
 		}
-		records = append(records, record)
+		records = append(records, copyRecord(record))
 	}
 	return records, nil
 }
@@ -242,17 +292,56 @@ func (c *ControlPlane) RecordsOf(_ context.Context, source notification.ObjectRe
 // CreateRecord stores one attempt's record, refusing a name that is already
 // stored (NOTIFY-C-2) and refusing any write to a class that is not served
 // (KOSD-C-19).
-func (c *ControlPlane) CreateRecord(_ context.Context, record notification.Record) error {
+func (c *ControlPlane) CreateRecord(_ context.Context, record notification.Record) (notification.Record, error) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.Served != nil && !c.Served(notification.KindDeliveryRecord) {
-		return fmt.Errorf("%s is not served: its component is disabled or uninstalled", notification.KindDeliveryRecord)
+		return record, fmt.Errorf("%s is not served: its component is disabled or uninstalled", notification.KindDeliveryRecord)
 	}
 	for _, stored := range c.records {
 		if stored.Name == record.Name {
-			return notification.ErrRecordExists
+			return record, notification.ErrRecordExists
 		}
 	}
+	c.recordVersion++
+	record.ResourceVersion = strconv.FormatUint(c.recordVersion, 10)
+	record.Annotations = cloneStrings(record.Annotations)
 	c.records = append(c.records, record)
-	return nil
+	return copyRecord(record), nil
+}
+
+// UpdateRecord completes an attempt record already stored by CreateRecord
+// before the send (NOTIFY-C-2, NOTIFY-C-3).
+func (c *ControlPlane) UpdateRecord(_ context.Context, record notification.Record) (notification.Record, error) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for index := range c.records {
+		if c.records[index].Name == record.Name {
+			if record.ResourceVersion == "" || record.ResourceVersion != c.records[index].ResourceVersion {
+				return record, notification.ErrRecordConflict
+			}
+			c.recordVersion++
+			record.ResourceVersion = strconv.FormatUint(c.recordVersion, 10)
+			record.Annotations = cloneStrings(record.Annotations)
+			c.records[index] = record
+			return copyRecord(record), nil
+		}
+	}
+	return record, fmt.Errorf("delivery record %s is not stored", record.Name)
+}
+
+func cloneStrings(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+func copyRecord(record notification.Record) notification.Record {
+	record.Annotations = cloneStrings(record.Annotations)
+	return record
 }

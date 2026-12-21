@@ -26,7 +26,10 @@ func TestMatch__deduplicates_identical_attempts_and_keeps_transition_dedup(t *te
 	sends := newSender()
 	controlPlane := harness.NewControlPlane()
 	controlPlane.AddChannel("hooks",
-		notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: "https://hooks.example.test/kos"}, channelSecret)
+		notification.ChannelSpec{
+			Type:          notification.ChannelTypeWebhook,
+			Configuration: notification.ChannelConfiguration{Endpoint: "https://hooks.example.test/kos"},
+		}, channelSecret)
 	controlPlane.AddSubscription("apps", notification.SubscriptionSpec{
 		Source: source, Reasons: []string{"Failed"}, Channels: []string{"hooks"},
 	}, createdAt)
@@ -34,19 +37,19 @@ func TestMatch__deduplicates_identical_attempts_and_keeps_transition_dedup(t *te
 	// One event is older than the subscription, one is older than the read
 	// window, one matches, one has another reason and one another source.
 	controlPlane.AddEvent(notification.Event{
-		Name: "before-subscription", Source: source, Reason: "Failed", LastSeen: createdAt.Add(-5 * time.Minute),
+		Name: "before-subscription", Source: source, Reason: "Failed", CreationTimestamp: createdAt.Add(-5 * time.Minute),
 	})
 	controlPlane.AddEvent(notification.Event{
-		Name: "outside-window", Source: source, Reason: "Failed", LastSeen: now.Add(-2 * time.Hour),
+		Name: "outside-window", Source: source, Reason: "Failed", CreationTimestamp: now.Add(-2 * time.Hour),
 	})
 	controlPlane.AddEvent(notification.Event{
-		Name: "matching", Source: source, Reason: "Failed", LastSeen: matchedAt,
+		Name: "matching", Source: source, Reason: "Failed", CreationTimestamp: matchedAt,
 	})
 	controlPlane.AddEvent(notification.Event{
-		Name: "other-reason", Source: source, Reason: "Pulled", LastSeen: now.Add(-4 * time.Minute),
+		Name: "other-reason", Source: source, Reason: "Pulled", CreationTimestamp: now.Add(-4 * time.Minute),
 	})
 	controlPlane.AddEvent(notification.Event{
-		Name: "other-source", Source: other, Reason: "Failed", LastSeen: now.Add(-3 * time.Minute),
+		Name: "other-source", Source: other, Reason: "Failed", CreationTimestamp: now.Add(-3 * time.Minute),
 	})
 
 	controller := controlPlane.ControllerWithSender(now, sends)
@@ -56,21 +59,25 @@ func TestMatch__deduplicates_identical_attempts_and_keeps_transition_dedup(t *te
 	if hits := sends.Hits("hooks"); hits != 1 {
 		t.Fatalf("the channel received %d deliveries, want only the matching event", hits)
 	}
-	// The one delivery is the matching event itself: its moment, source and
-	// reason exclude the historical, non-matching and other-source events.
+	// The one delivery is the matching event itself: its trigger UID, source
+	// UID and record identity exclude the historical, non-matching and
+	// other-source events.
 	attempts := sends.attemptsFor("hooks")
 	if len(attempts) != 1 {
 		t.Fatalf("the channel has %d attempts, want only the matching event", len(attempts))
 	}
-	if message := attempts[0].Message; message.Kind != notification.TriggerKindEvent ||
-		message.Reason != "Failed" || message.Source != source || !message.At.Equal(matchedAt) {
-		t.Fatalf("the delivery reads kind %q reason %q source %+v at %s, want the matching Failed event at %s",
-			message.Kind, message.Reason, message.Source, message.At, matchedAt)
+	matchTrigger := expectedTriggerUID("event-uid:matching", "subscription-uid:apps")
+	if message := attempts[0].Message; message.TriggerUID != matchTrigger || message.SourceUID != "source-uid:shop" {
+		t.Fatalf("the delivery reads %+v, want trigger %q of source-uid:shop", message, matchTrigger)
 	}
 	// The whole record set grew by exactly one: a record written for another
 	// source or another event would show up here too.
 	if total := len(controlPlane.StoredRecords()); total != 1 {
 		t.Fatalf("the round left %d records in total, want only the matching event's", total)
+	}
+	if record := controlPlane.StoredRecords()[0]; record.Spec.SourceEventUID != "event-uid:matching" ||
+		!record.Spec.At.Equal(matchedAt) || record.Spec.TriggerUID != matchTrigger {
+		t.Fatalf("the matching record reads %+v", record.Spec)
 	}
 
 	// A condition that appears after the subscription is established triggers
@@ -89,10 +96,16 @@ func TestMatch__deduplicates_identical_attempts_and_keeps_transition_dedup(t *te
 	if len(attempts) != 2 {
 		t.Fatalf("the state transition left %d attempts in total, want 2", len(attempts))
 	}
-	if message := attempts[1].Message; message.Kind != notification.TriggerKindState ||
-		message.Reason != "" || message.Source != source || !message.At.Equal(firstStateAt) {
-		t.Fatalf("the state delivery reads kind %q reason %q source %+v at %s, want the Ready transition at %s",
-			message.Kind, message.Reason, message.Source, message.At, firstStateAt)
+	stateTrigger := attempts[1].Message.TriggerUID
+	if stateTrigger == "" || stateTrigger == matchTrigger || attempts[1].Message.SourceUID != "source-uid:shop" {
+		t.Fatalf("the state delivery reads %+v, want its own trigger of source-uid:shop", attempts[1].Message)
+	}
+	records := controlPlane.StoredRecords()
+	stateRecord := records[1]
+	if stateRecord.Spec.TriggerUID != stateTrigger || stateRecord.Spec.SourceEventUID != "" ||
+		len(stateRecord.Spec.TriggerChannelUIDs) != 0 || !stateRecord.Spec.At.Equal(firstStateAt) {
+		t.Fatalf("the state record reads %+v, want a state trigger at %s with no event fields",
+			stateRecord.Spec, firstStateAt)
 	}
 	for range 2 {
 		if _, err := controller.Sync(ctx); err != nil {
@@ -126,9 +139,21 @@ func TestMatch__deduplicates_identical_attempts_and_keeps_transition_dedup(t *te
 	if len(attempts) != 4 {
 		t.Fatalf("the two value changes left %d attempts in total, want 4", len(attempts))
 	}
-	if !attempts[2].Message.At.Equal(secondStateAt) || !attempts[3].Message.At.Equal(thirdStateAt) {
-		t.Errorf("the value changes delivered at %s and %s, want %s and %s",
-			attempts[2].Message.At, attempts[3].Message.At, secondStateAt, thirdStateAt)
+	if attempts[2].Message.TriggerUID == attempts[1].Message.TriggerUID ||
+		attempts[3].Message.TriggerUID == attempts[2].Message.TriggerUID ||
+		attempts[3].Message.TriggerUID == attempts[1].Message.TriggerUID {
+		t.Errorf("the value changes reused a trigger UID: %q, %q, %q",
+			attempts[1].Message.TriggerUID, attempts[2].Message.TriggerUID, attempts[3].Message.TriggerUID)
+	}
+	byTrigger := map[string]notification.Record{}
+	for _, record := range controlPlane.StoredRecords() {
+		byTrigger[record.Spec.TriggerUID] = record
+	}
+	if !byTrigger[attempts[2].Message.TriggerUID].Spec.At.Equal(secondStateAt) ||
+		!byTrigger[attempts[3].Message.TriggerUID].Spec.At.Equal(thirdStateAt) {
+		t.Errorf("the value changes were recorded at %v and %v, want %s and %s",
+			byTrigger[attempts[2].Message.TriggerUID].Spec.At,
+			byTrigger[attempts[3].Message.TriggerUID].Spec.At, secondStateAt, thirdStateAt)
 	}
 	if total := len(controlPlane.StoredRecords()); total != 4 {
 		t.Fatalf("the two value changes left %d records in total, want 4", total)
@@ -138,7 +163,7 @@ func TestMatch__deduplicates_identical_attempts_and_keeps_transition_dedup(t *te
 	// that follow (NOTIFY-C-2).
 	controlPlane.RemoveSubscription("apps")
 	controlPlane.AddEvent(notification.Event{
-		Name: "after-deletion", Source: source, Reason: "Failed", LastSeen: now.Add(-30 * time.Second),
+		Name: "after-deletion", Source: source, Reason: "Failed", CreationTimestamp: now.Add(-30 * time.Second),
 	})
 	controlPlane.SetObjectState(source, []notification.Condition{{
 		Type: "Ready", Status: "Unknown", Reason: "Unknown", LastTransitionTime: now.Add(30 * time.Second),

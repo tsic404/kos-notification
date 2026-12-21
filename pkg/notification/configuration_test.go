@@ -29,11 +29,14 @@ func TestConfigurationSurface__accepts_only_declared_channel_kinds_and_reads_thr
 
 	// The create entry lists the types the write accepts: one list feeds both.
 	listed := listedChannelKinds(t)
-	if !slices.Equal(listed, notification.SupportedChannelKinds()) {
-		t.Fatalf("create entry lists %v, the write accepts %v", listed, notification.SupportedChannelKinds())
+	if !slices.Equal(listed, notification.SupportedChannelTypes()) {
+		t.Fatalf("create entry lists %v, the write accepts %v", listed, notification.SupportedChannelTypes())
 	}
 	for _, kind := range listed {
-		if err := (notification.ChannelSpec{Kind: kind, Endpoint: webhookAddress}).Validate(); err != nil {
+		if err := (notification.ChannelSpec{
+			Type:          kind,
+			Configuration: notification.ChannelConfiguration{Endpoint: webhookAddress},
+		}).Validate(); err != nil {
 			t.Fatalf("a listed channel type %q is not accepted: %v", kind, err)
 		}
 	}
@@ -45,14 +48,17 @@ func TestConfigurationSurface__accepts_only_declared_channel_kinds_and_reads_thr
 	// An unsupported type is rejected with its reason and writes nothing.
 	_, err = writers.WriteChannel(context.Background(), owner, notification.ChannelWrite{
 		Name: "mail",
-		Spec: notification.ChannelSpec{Kind: "email", Endpoint: webhookAddress},
+		Spec: notification.ChannelSpec{
+			Type:          "email",
+			Configuration: notification.ChannelConfiguration{Endpoint: webhookAddress},
+		},
 	})
 	rejection := &notification.Rejection{}
 	if !errors.As(err, &rejection) {
 		t.Fatalf("an unsupported channel type was not rejected: %v", err)
 	}
-	if rejection.Code != notification.CodeUnsupportedChannelKind {
-		t.Fatalf("rejection code is %q, want %q", rejection.Code, notification.CodeUnsupportedChannelKind)
+	if rejection.Code != notification.CodeChannelTypeUnsupported {
+		t.Fatalf("rejection code is %q, want %q", rejection.Code, notification.CodeChannelTypeUnsupported)
 	}
 	if !strings.Contains(rejection.Reason, "不支持的渠道类型") {
 		t.Fatalf("rejection carries no reason: %q", rejection.Reason)
@@ -63,7 +69,10 @@ func TestConfigurationSurface__accepts_only_declared_channel_kinds_and_reads_thr
 
 	channel, err := writers.WriteChannel(context.Background(), owner, notification.ChannelWrite{
 		Name: "hooks",
-		Spec: notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: webhookAddress},
+		Spec: notification.ChannelSpec{
+			Type:          notification.ChannelTypeWebhook,
+			Configuration: notification.ChannelConfiguration{Endpoint: webhookAddress},
+		},
 	})
 	if err != nil {
 		t.Fatalf("write a supported channel: %v", err)
@@ -73,7 +82,7 @@ func TestConfigurationSurface__accepts_only_declared_channel_kinds_and_reads_thr
 	}
 
 	// A subscription's target channel set is readable, one subscription may
-	// name several channels, and an empty set is rejected with its reason.
+	// name several channels, and an empty set is valid.
 	subscription, err := writers.WriteSubscription(context.Background(), owner, notification.SubscriptionWrite{
 		Name: "apps",
 		Spec: notification.SubscriptionSpec{
@@ -89,18 +98,18 @@ func TestConfigurationSurface__accepts_only_declared_channel_kinds_and_reads_thr
 		t.Fatalf("subscription target channels read as %v", subscription.Channels)
 	}
 	written := len(objects.written)
-	_, err = writers.WriteSubscription(context.Background(), owner, notification.SubscriptionWrite{
+	emptySubscription, err := writers.WriteSubscription(context.Background(), owner, notification.SubscriptionWrite{
 		Name: "empty",
 		Spec: notification.SubscriptionSpec{Source: notification.ObjectRef{Kind: "Application", Name: "shop"}},
 	})
-	if !errors.As(err, &rejection) || rejection.Code != notification.CodeInvalidSubscription {
-		t.Fatalf("a subscription without a channel was not rejected: %v", err)
+	if err != nil {
+		t.Fatalf("a subscription with an empty channel set was rejected: %v", err)
 	}
-	if !strings.Contains(rejection.Reason, "至少指向一个渠道") {
-		t.Fatalf("rejection carries no reason: %q", rejection.Reason)
+	if emptySubscription.Channels == nil || len(emptySubscription.Channels) != 0 {
+		t.Fatalf("an empty channel set reads as %v, want an empty list", emptySubscription.Channels)
 	}
-	if len(objects.written) != written {
-		t.Fatalf("the rejected subscription wrote an object: %d objects stored", len(objects.written)-written)
+	if len(objects.written) != written+1 {
+		t.Fatalf("the empty subscription did not write its object")
 	}
 
 	// The page carries the three items with their sources, and each item has
@@ -173,8 +182,10 @@ func TestConfigurationSurface__accepts_only_declared_channel_kinds_and_reads_thr
 		Records: []notification.Record{{
 			Name: "record-1",
 			Spec: notification.RecordSpec{
-				Channel: "hooks", Subscription: "apps",
-				Source:  notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"},
+				TriggerUID: "trigger-1", Channel: "hooks", ChannelUID: "channel-uid:hooks",
+				Subscription: "apps", SubscriptionUID: "subscription-uid:apps",
+				Source:    notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"},
+				SourceUID: "source-uid:shop", AttemptUID: "attempt-1",
 				Attempt: 1, Result: notification.ResultFailed, Reason: "channel answered 500",
 			},
 		}},

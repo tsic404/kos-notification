@@ -2,10 +2,10 @@ package notification
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -20,20 +20,30 @@ const (
 )
 
 // Trigger is one delivery the controller owes: what happened, the subscription
-// that matched and the channel it targets. Its identity is stable when the same
-// event or the same observed state is read again, so the records of one
-// delivery form one set and a replay adds nothing (NOTIFY-C-2).
+// that matched and the channel it targets. Its TriggerUID is stable when the
+// same event or observed state is read again, so records of one delivery form
+// one set and a replay adds nothing (NOTIFY-C-2, NOTIFY-C-3).
 type Trigger struct {
 	// Kind is the event or the state transition.
 	Kind TriggerKind
+	// TriggerUID identifies one accepted trigger.
+	TriggerUID string
+	// SourceEventUID is the event's immutable UID; empty for state triggers.
+	SourceEventUID string
+	// TriggerChannelUIDs is the frozen, sorted, deduplicated target channel UID
+	// snapshot of an Event trigger; empty for state triggers.
+	TriggerChannelUIDs []string
 	// Subscription is the matching subscription's name.
 	Subscription string
+	// SubscriptionUID is the matching subscription's immutable UID.
+	SubscriptionUID string
 	// Channel is the target channel's name.
 	Channel string
 	// Source is the object that matched.
 	Source ObjectRef
-	// Key identifies what happened: the event name, or the digest of the
-	// observed conditions.
+	// SourceUID is the source object's immutable UID.
+	SourceUID string
+	// Key identifies the observed transition of a state trigger.
 	Key string
 	// Reason is the event reason the message carries; a state change has none.
 	Reason string
@@ -41,22 +51,56 @@ type Trigger struct {
 	At time.Time
 }
 
-// recordPrefix is the name prefix every attempt record of one delivery carries.
-func (t Trigger) recordPrefix() string {
-	key := strings.Join([]string{
-		string(t.Kind), t.Subscription, t.Channel,
-		t.Source.APIGroup, t.Source.Kind, t.Source.Namespace, t.Source.Name,
-		t.Key,
-	}, "/")
-	sum := sha256.Sum256([]byte(key))
-	return "delivery-" + hex.EncodeToString(sum[:8]) + "-"
+// eventTriggerUID is the SHA-256 of the two UTF-8 strings each prefixed with a
+// 32-bit big-endian length (NOTIFY-C-2). It stays stable across event versions
+// and controller restarts.
+func eventTriggerUID(sourceEventUID, subscriptionUID string) string {
+	digest := sha256.New()
+	var length [4]byte
+	for _, value := range []string{sourceEventUID, subscriptionUID} {
+		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+		digest.Write(length[:])
+		digest.Write([]byte(value))
+	}
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
-// recordName is the name of one attempt's record; the attempt number is part
-// of the name, so a replay of the same attempt collides instead of adding a
-// second record (NOTIFY-C-3).
-func (t Trigger) recordName(attempt int) string {
-	return t.recordPrefix() + strconv.Itoa(attempt)
+// stateTriggerUID derives a stable UID for one observed state transition. A
+// condition that transitions back later carries a new transition time and
+// therefore a new UID (NOTIFY-C-3).
+func stateTriggerUID(subscriptionUID, sourceUID, key string) string {
+	digest := sha256.New()
+	var length [4]byte
+	for _, value := range []string{subscriptionUID, sourceUID, key} {
+		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+		digest.Write(length[:])
+		digest.Write([]byte(value))
+	}
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// recordName is the name of one attempt's record for one channel. The attempt
+// number is part of the name, so a replay collides instead of adding a second
+// record (NOTIFY-C-3).
+func (t Trigger) recordName(channel string, attempt int) string {
+	sum := sha256.Sum256([]byte("delivery\x00" + t.TriggerUID + "\x00" + channel))
+	return "delivery-" + hex.EncodeToString(sum[:8]) + "-" + strconv.Itoa(attempt)
+}
+
+// triggerChannelUIDs returns the sorted, deduplicated channel UIDs of a
+// trigger's target set (NOTIFY-C-2).
+func triggerChannelUIDs(channels []Channel) []string {
+	seen := make(map[string]bool, len(channels))
+	uids := make([]string, 0, len(channels))
+	for _, channel := range channels {
+		if channel.UID == "" || seen[channel.UID] {
+			continue
+		}
+		seen[channel.UID] = true
+		uids = append(uids, channel.UID)
+	}
+	sort.Strings(uids)
+	return uids
 }
 
 // conditionKey digests the observed conditions and reports the newest
