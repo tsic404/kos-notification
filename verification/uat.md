@@ -26,12 +26,14 @@
 
 证据：记录组件与控制器状态、`observes` 声明；若要做“无记录”观察，须同时证明该窗口内没有其它调和轮次（无渠道/订阅或受管记录变更），否则只记录“当前不可用”的状态，不据此断言一定没有投递。
 
-### UAT-NOTIFY-2 凭据不回显
+### UAT-NOTIFY-2 凭据不回显（当前正式入口未接通新凭据写路径）
 
-1. 创建渠道时提交一次性凭据（控制面对通知 `Channel` 剥离 `spec.credential` 并写入凭据存储）。
+1. 待 `kosd` 正式入口接通 `spec.configuration.bearerToken` 的剥离与字段校验后，创建渠道时提交一次性凭据。
 2. 读取渠道与通知页。
 
-预期：通知页的渠道项只有 `credentialSet: true`；通用对象 GET 返回不含凭据值的对象，也没有 `credentialSet`；页面、记录、日志都不出现凭据值。
+预期（在正式入口接通本仓写路径后）：通知页的渠道项只有 `credentialSet: true`；通用对象 GET 返回所存对象，只保证不返回已剥离的旧 `spec.credential` 值，也没有 `credentialSet`；页面、记录、日志都不出现凭据值。当前通用写入口不剥离、也不隐藏嵌套的 `spec.configuration.bearerToken`，接通前不要提交真实凭据。
+
+当前不可用：当前 `kosd` 通用写入口只剥离旧 `spec.credential`，不剥离 `spec.configuration.bearerToken`，因此不要在正式安装上提交真实凭据；本仓 `Writers` 的单测不能替代正式入口验证。
 
 证据：渠道读取 JSON、页面截图、日志检索结果（说明检索的是哪些位置）。
 

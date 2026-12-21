@@ -52,7 +52,8 @@ func TestRecordRead__applies_owner_member_guest_visibility_and_marks_deleted_sou
 	plane.AddSource(app, notification.Source{Members: members})
 	plane.AddSource(volume, notification.Source{Owner: "alice"})
 	plane.AddChannel("hooks", notification.ChannelSpec{
-		Kind: notification.ChannelKindWebhook, Endpoint: "https://hooks.example.test/kos",
+		Type:          notification.ChannelTypeWebhook,
+		Configuration: notification.ChannelConfiguration{Endpoint: "https://hooks.example.test/kos"},
 	}, "")
 	plane.AddSubscription("apps", notification.SubscriptionSpec{
 		Source: app, Reasons: []string{"Failed"}, Channels: []string{"hooks"},
@@ -61,7 +62,7 @@ func TestRecordRead__applies_owner_member_guest_visibility_and_marks_deleted_sou
 		Source: volume, Channels: []string{"hooks"},
 	}, createdAt)
 	plane.AddEvent(notification.Event{
-		Name: "shop.17f0", Source: app, Reason: "Failed", LastSeen: now.Add(-time.Minute),
+		Name: "shop.17f0", Source: app, Reason: "Failed", CreationTimestamp: now.Add(-time.Minute),
 	})
 	plane.SetObjectState(volume, []notification.Condition{{
 		Type: "Reconciled", Status: "False", Reason: "VolumeLost",

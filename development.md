@@ -11,10 +11,13 @@ make test        # pkg/ 与 cmd/ 的单元测试（-v 逐例输出）
 make cover       # 同一批单测 + 语句覆盖率门禁（≥80%）
 make acceptance  # tests/ 下的集成用例
 make pack        # 打出扩展包（不带控制器镜像；发布包用 kos-notification-pack 的 --controller-image）
+make image       # 构建控制器运行镜像（CONTROLLER_IMAGE 可指定引用；不推送）
 make check       # build + vet + cover
 ```
 
 CI 在 `pull_request` 与 `main` 上依次执行 `make check`、`make acceptance`、`make pack`。
+
+发布时先 `make image CONTROLLER_IMAGE=<registry>/<image>:<tag>` 并推送到 registry，再从推送结果取得 manifest digest，以 `--controller-image <registry>/<image>@sha256:<digest>` 打出扩展包（`KOSD-C-106`）。安装只运行包声明里的 digest 固定引用。
 
 ## 单测与集成
 

@@ -2,7 +2,12 @@ package backend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/tsic404/kos-notification/pkg/notification"
@@ -48,4 +53,27 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 // RoundTrip runs the scripted exchange.
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return f(request)
+}
+
+// httpResponse builds one scripted answer.
+func httpResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// expectedTriggerUID computes NOTIFY-C-2's trigger UID independently of the
+// implementation.
+func expectedTriggerUID(sourceEventUID, subscriptionUID string) string {
+	digest := sha256.New()
+	var length [4]byte
+	for _, value := range []string{sourceEventUID, subscriptionUID} {
+		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+		digest.Write(length[:])
+		digest.Write([]byte(value))
+	}
+	return fmt.Sprintf("%x", digest.Sum(nil))
 }

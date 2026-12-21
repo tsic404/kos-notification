@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/tsic404/kos-notification/internal/harness"
 	"github.com/tsic404/kos-notification/pkg/notification"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -47,10 +48,12 @@ func TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_ev
 	// not admitted, so the read boundary can be observed (KOSD-C-59).
 	controlPlane.AddSource(source, notification.Source{Members: []string{"alice"}})
 	controlPlane.AddChannel("hooks", notification.ChannelSpec{
-		Kind: notification.ChannelKindWebhook, Endpoint: "https://hooks.example.test/kos",
+		Type:          notification.ChannelTypeWebhook,
+		Configuration: notification.ChannelConfiguration{Endpoint: "https://hooks.example.test/kos"},
 	}, channelSecret)
 	controlPlane.AddChannel("broken", notification.ChannelSpec{
-		Kind: notification.ChannelKindWebhook, Endpoint: "https://broken.example.test/kos",
+		Type:          notification.ChannelTypeWebhook,
+		Configuration: notification.ChannelConfiguration{Endpoint: "https://broken.example.test/kos"},
 	}, channelSecret)
 	// One subscription, one trigger, two channels: the channels share the
 	// trigger and nothing else (NOTIFY-C-8).
@@ -58,7 +61,7 @@ func TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_ev
 		Source: source, Reasons: []string{"Failed"}, Channels: []string{"hooks", "broken"},
 	}, createdAt)
 	controlPlane.AddEvent(notification.Event{
-		Name: "shop.17f0", Source: source, Reason: "Failed", LastSeen: triggerAt,
+		Name: "shop.17f0", Source: source, Reason: "Failed", CreationTimestamp: triggerAt,
 	})
 
 	// The desktop notification center reads the run kernel's recent events; a
@@ -136,11 +139,26 @@ func TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_ev
 	}
 	// Every attempt sent the same trigger, so the retries are that delivery's
 	// attempts and not a second trigger's (NOTIFY-C-8).
+	triggerUID := expectedTriggerUID("event-uid:shop.17f0", "subscription-uid:apps")
+	attemptUIDs := map[string]bool{}
 	for index, attempt := range sends.attemptsFor("broken") {
-		if attempt.Message.Source != source || attempt.Message.Reason != "Failed" ||
-			!attempt.Message.At.Equal(triggerAt) {
-			t.Errorf("the failed channel's attempt %d sent %+v, want the trigger event at %s",
-				index+1, attempt.Message, triggerAt)
+		if attempt.Message.TriggerUID != triggerUID || attempt.Message.SourceUID != "source-uid:shop" {
+			t.Errorf("the failed channel's attempt %d sent %+v, want trigger %q of source-uid:shop",
+				index+1, attempt.Message, triggerUID)
+		}
+	}
+	if len(failed) != 0 {
+		for _, record := range failed {
+			if record.Spec.TriggerUID != triggerUID || record.Spec.SourceEventUID != "event-uid:shop.17f0" {
+				t.Errorf("attempt %d names trigger %q event %q", record.Spec.Attempt, record.Spec.TriggerUID, record.Spec.SourceEventUID)
+			}
+			if record.Spec.AttemptUID == "" || attemptUIDs[record.Spec.AttemptUID] {
+				t.Errorf("attempt %d has an empty or repeated attempt UID %q", record.Spec.Attempt, record.Spec.AttemptUID)
+			}
+			attemptUIDs[record.Spec.AttemptUID] = true
+			if !record.Spec.At.Equal(triggerAt) {
+				t.Errorf("attempt %d records time %s, want %s", record.Spec.Attempt, record.Spec.At, triggerAt)
+			}
 		}
 	}
 
@@ -205,7 +223,7 @@ func TestDeliveryRecords__keep_each_channel_attempt_and_declare_no_desktop_or_ev
 	}
 	if memberSet, err := reader.Read(ctx, alice, source); err != nil {
 		t.Errorf("the Member named by the source reads the delivery results: %v", err)
-	} else if !slices.Equal(set.Records, memberSet.Records) {
+	} else if !reflect.DeepEqual(set.Records, memberSet.Records) {
 		t.Errorf("the Member reads other delivery results than the Owner")
 	}
 

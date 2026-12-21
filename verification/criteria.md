@@ -9,9 +9,9 @@
 | 判据 | 用例 | 测试文件 |
 |---|---|---|
 | `NOTIFY-TC-1` | 投递与每次尝试的记录 | `pkg/notification/delivery_test.go` |
-| `NOTIFY-TC-2` | 触发匹配与跃迁去重 | `pkg/notification/matching_test.go` |
-| `NOTIFY-TC-3` | 渠道/订阅配置与写入口 | `pkg/notification/configuration_test.go` |
-| `NOTIFY-TC-4` | 有界重试与渠道/订阅隔离 | `pkg/notification/retry_test.go` |
+| `NOTIFY-TC-2` | 触发匹配、事件基线/窗口/快照与跃迁去重 | `pkg/notification/matching_test.go`、`pkg/notification/event_trigger_test.go` |
+| `NOTIFY-TC-3` | 渠道/订阅配置与写入口 | `pkg/notification/configuration_test.go`、`pkg/notification/write_internal_test.go` |
+| `NOTIFY-TC-4` | 有界重试、渠道/订阅隔离与 webhook 外发边界 | `pkg/notification/retry_test.go`、`pkg/notification/sender_test.go`、`pkg/backend/delivery_test.go` |
 | `NOTIFY-TC-5` | 凭据写入与回读边界 | `pkg/notification/credential_test.go` |
 | `NOTIFY-TC-6` | 记录可见性与来源保留 | `pkg/notification/visibility_test.go` |
 | `NOTIFY-TC-7` | 记录详情与已删除标记 | `pkg/notification/delivery_detail_test.go` |

@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,9 +36,10 @@ type deliveryFixture struct {
 	events        []notification.Event
 	states        map[notification.ObjectRef]notification.ObjectState
 	records       []notification.Record
-	// transport is the scripted channel transport; nil fails the send with an
-	// unreachable destination.
-	transport http.RoundTripper
+	recordVersion uint64
+	resolver      notification.IPResolver
+	dialContext   func(ctx context.Context, network, addr string) (net.Conn, error)
+	rootCAs       *x509.CertPool
 	// eventNamespaces records the namespaces the last round asked the event
 	// source for, so a test can assert the read was scoped rather than
 	// cluster-wide (KOSD-C-118).
@@ -48,17 +53,25 @@ func newDeliveryFixture(now time.Time, endpoint string) *deliveryFixture {
 		now: now,
 		channels: map[string]notification.Channel{
 			"hooks": {
-				Name: "hooks", Kind: notification.ChannelKindWebhook, Endpoint: endpoint,
-				UID: "channel-uid", ConfigVersion: "17",
+				Name: "hooks", Type: notification.ChannelTypeWebhook, Endpoint: endpoint,
+				UID: "channel-uid", ConfigVersion: "17.0",
 			},
 		},
 		events: []notification.Event{{
-			Name: "shop.1", Source: source, Reason: "Failed", LastSeen: now.Add(-time.Minute),
+			UID: "event-uid:shop.1", ResourceVersion: "1", Name: "shop.1",
+			Source: source, SourceUID: "source-uid:shop", Reason: "Failed",
+			CreationTimestamp: now.Add(-time.Minute),
 		}},
 		states: map[notification.ObjectRef]notification.ObjectState{},
+		resolver: resolverFunc(func(context.Context, string, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("8.8.8.8")}, nil
+		}),
+		dialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("no receiver configured")
+		},
 	}
 	fixture.subscriptions = []notification.SubscriptionState{{
-		Name: "apps",
+		Name: "apps", UID: "subscription-uid:apps",
 		Spec: notification.SubscriptionSpec{
 			Source: source, Reasons: []string{"Failed"}, Channels: []string{"hooks"},
 		},
@@ -76,6 +89,16 @@ func (f *deliveryFixture) Subscriptions(context.Context) ([]notification.Subscri
 func (f *deliveryFixture) Channel(_ context.Context, name string) (notification.Channel, bool, error) {
 	channel, found := f.channels[name]
 	return channel, found, nil
+}
+
+// ChannelByUID reads one channel by its immutable UID.
+func (f *deliveryFixture) ChannelByUID(_ context.Context, uid string) (notification.Channel, bool, error) {
+	for _, channel := range f.channels {
+		if channel.UID == uid {
+			return channel, true, nil
+		}
+	}
+	return notification.Channel{}, false, nil
 }
 
 // RecentEvents reads the event window for the namespaces the round named.
@@ -100,24 +123,59 @@ func (f *deliveryFixture) ObjectState(_ context.Context, ref notification.Object
 func (f *deliveryFixture) Records(_ context.Context, query notification.RecordQuery) ([]notification.Record, error) {
 	records := []notification.Record{}
 	for _, record := range f.records {
-		if record.Spec.Channel == query.Channel &&
-			record.Spec.Subscription == query.Subscription &&
-			record.Spec.Source == query.Source {
-			records = append(records, record)
+		if query.TriggerUID != "" && record.Spec.TriggerUID != query.TriggerUID {
+			continue
 		}
+		if query.SourceEventUID != "" && record.Spec.SourceEventUID != query.SourceEventUID {
+			continue
+		}
+		if query.ChannelUID != "" && record.Spec.ChannelUID != query.ChannelUID {
+			continue
+		}
+		if query.Channel != "" && record.Spec.Channel != query.Channel {
+			continue
+		}
+		if query.SubscriptionUID != "" && record.Spec.SubscriptionUID != query.SubscriptionUID {
+			continue
+		}
+		if query.Subscription != "" && record.Spec.Subscription != query.Subscription {
+			continue
+		}
+		if query.Source != (notification.ObjectRef{}) && record.Spec.Source != query.Source {
+			continue
+		}
+		records = append(records, record)
 	}
 	return records, nil
 }
 
 // CreateRecord stores one attempt, refusing a repeated name.
-func (f *deliveryFixture) CreateRecord(_ context.Context, record notification.Record) error {
+func (f *deliveryFixture) CreateRecord(_ context.Context, record notification.Record) (notification.Record, error) {
 	for _, stored := range f.records {
 		if stored.Name == record.Name {
-			return notification.ErrRecordExists
+			return record, notification.ErrRecordExists
 		}
 	}
+	f.recordVersion++
+	record.ResourceVersion = strconv.FormatUint(f.recordVersion, 10)
 	f.records = append(f.records, record)
-	return nil
+	return record, nil
+}
+
+// UpdateRecord completes an attempt record the controller persisted first.
+func (f *deliveryFixture) UpdateRecord(_ context.Context, record notification.Record) (notification.Record, error) {
+	for index := range f.records {
+		if f.records[index].Name == record.Name {
+			if record.ResourceVersion == "" || record.ResourceVersion != f.records[index].ResourceVersion {
+				return record, notification.ErrRecordConflict
+			}
+			f.recordVersion++
+			record.ResourceVersion = strconv.FormatUint(f.recordVersion, 10)
+			f.records[index] = record
+			return record, nil
+		}
+	}
+	return record, errors.New("record not stored")
 }
 
 // grantStub is one scripted credential source.
@@ -151,19 +209,68 @@ func newDeliveryController(f *deliveryFixture, grants notification.SecretSource,
 		States:        f,
 		Secrets:       grants,
 		Records:       f,
-		Sender:        WebhookSender{Now: clock, Transport: f.transport},
-		Now:           clock,
-		Log:           log,
+		Sender: WebhookSender{
+			Now: clock, Resolver: f.resolver, DialContext: f.dialContext, RootCAs: f.rootCAs,
+		},
+		Now: clock,
+		Log: log,
 	}
 }
 
-// httpResponse builds one scripted answer.
-func httpResponse(status int, body string) *http.Response {
-	return &http.Response{
-		StatusCode: status,
-		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(body)),
+// resolverFunc adapts one function to notification.IPResolver.
+type resolverFunc func(ctx context.Context, network, host string) ([]net.IP, error)
+
+func (f resolverFunc) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	return f(ctx, network, host)
+}
+
+// receiver is a local TLS server standing in for a public webhook endpoint.
+type receiver struct {
+	address  string
+	requests atomic.Int32
+	server   *http.Server
+	listener net.Listener
+}
+
+func startReceiver(t *testing.T, authority *testAuthority, dnsNames ...string) *receiver {
+	t.Helper()
+	certificate := authority.issueForHosts(t, "receiver", dnsNames)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &http.Server{
+		TLSConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{certificate},
+		},
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+	receiver := &receiver{address: listener.Addr().String(), server: server, listener: listener}
+	go func() { _ = server.ServeTLS(listener, "", "") }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+	})
+	return receiver
+}
+
+// handle installs the receiver's handler.
+func (r *receiver) handle(handler http.Handler) {
+	r.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		r.requests.Add(1)
+		handler.ServeHTTP(w, request)
+	})
+}
+
+// dialer returns a DialContext that records the verified address and connects
+// to the local receiver.
+func (r *receiver) dialer(dialed *[]string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dialed != nil {
+			*dialed = append(*dialed, addr)
+		}
+		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", r.address)
 	}
 }
 
@@ -204,16 +311,24 @@ func credentialResponse(t *testing.T, request CredentialUseRequest, secret strin
 func TestDelivery__writes_a_delivered_record_for_an_accepted_send(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
 	var received notification.Message
-	fixture.transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.String() != fixture.channels["hooks"].Endpoint {
-			t.Errorf("the send went to %q, want the channel endpoint", request.URL)
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if got := "https://" + request.Host + request.URL.RequestURI(); got != fixture.channels["hooks"].Endpoint {
+			t.Errorf("the send went to %q, want the channel endpoint", got)
 		}
 		if err := json.NewDecoder(request.Body).Decode(&received); err != nil {
 			t.Errorf("decode the message: %v", err)
 		}
-		return httpResponse(http.StatusNoContent, ""), nil
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	var dialed []string
+	fixture.resolver = resolverFunc(func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("8.8.8.8")}, nil
 	})
+	fixture.dialContext = server.dialer(&dialed)
+	fixture.rootCAs = authority.pool(t)
 	grants := &grantStub{grant: notification.CredentialGrant{
 		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
@@ -236,14 +351,20 @@ func TestDelivery__writes_a_delivered_record_for_an_accepted_send(t *testing.T) 
 			record.Spec.Attempt, record.Spec.Result, record.Spec.Reason)
 	}
 	message := received
-	if message.Subscription != "apps" || message.Channel != "hooks" || message.Reason != "Failed" {
-		t.Errorf("the channel received %+v", message)
+	triggerUID := expectedTriggerUID("event-uid:shop.1", "subscription-uid:apps")
+	if message.TriggerUID != triggerUID || message.SourceUID != "source-uid:shop" {
+		t.Errorf("the channel received %+v, want trigger %q of source-uid:shop", message, triggerUID)
 	}
-	if message.Source != (notification.ObjectRef{Kind: notification.KindApplication, Namespace: "apps", Name: "shop"}) {
-		t.Errorf("the channel received the source %+v", message.Source)
+	if len(dialed) != 1 || dialed[0] != "8.8.8.8:443" {
+		t.Errorf("the sender dialed %v, want the verified public address", dialed)
 	}
-	if message.Kind != notification.TriggerKindEvent {
-		t.Errorf("the channel received the kind %q, want an event", message.Kind)
+	if record.Spec.TriggerUID != triggerUID || record.Spec.SourceEventUID != "event-uid:shop.1" ||
+		record.Spec.SourceUID != "source-uid:shop" || record.Spec.ChannelUID != "channel-uid" ||
+		record.Spec.SubscriptionUID != "subscription-uid:apps" || record.Spec.AttemptUID == "" {
+		t.Errorf("the record identity is incomplete: %+v", record.Spec)
+	}
+	if !slices.Equal(record.Spec.TriggerChannelUIDs, []string{"channel-uid"}) {
+		t.Errorf("the record snapshot is %v", record.Spec.TriggerChannelUIDs)
 	}
 	assertNoCredential(t, fixture.records, logs.String())
 }
@@ -266,10 +387,10 @@ func TestDelivery__records_each_credential_failure_code_and_stops_at_the_bound(t
 			now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 			var hits atomic.Int32
 			fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
-			fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			fixture.dialContext = func(context.Context, string, string) (net.Conn, error) {
 				hits.Add(1)
-				return httpResponse(http.StatusNoContent, ""), nil
-			})
+				return nil, errors.New("a failed credential must not dial")
+			}
 			grants := &grantStub{err: &CredentialError{
 				Code: code, StatusCode: http.StatusForbidden, cause: errors.New("detail"),
 			}}
@@ -293,7 +414,7 @@ func TestDelivery__records_each_credential_failure_code_and_stops_at_the_bound(t
 				}
 			}
 			if hits.Load() != 0 {
-				t.Errorf("a failed credential request sent %d channel requests", hits.Load())
+				t.Errorf("a failed credential request dialed the channel %d times", hits.Load())
 			}
 			if grants.calls != notification.DefaultMaxAttempts {
 				t.Errorf("the delivery requested %d grants, want %d", grants.calls, notification.DefaultMaxAttempts)
@@ -312,14 +433,19 @@ func TestDelivery__records_each_credential_failure_code_and_stops_at_the_bound(t
 	}
 }
 
-// TestDelivery__records_the_destination_response_code_as_the_reason verifies a destination response becomes the
-// attempt's reason (NOTIFY-C-12).
+// TestDelivery__records_the_destination_response_code_as_the_reason verifies a
+// non-2xx destination answer records webhook_http_rejected (NOTIFY-C-12,
+// NOTIFY-ADR-001).
 func TestDelivery__records_the_destination_response_code_as_the_reason(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
-	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return httpResponse(http.StatusBadGateway, ""), nil
-	})
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	fixture.dialContext = server.dialer(nil)
+	fixture.rootCAs = authority.pool(t)
 	grants := &grantStub{grant: notification.CredentialGrant{
 		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
@@ -327,30 +453,31 @@ func TestDelivery__records_the_destination_response_code_as_the_reason(t *testin
 	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
 	syncUntilSettled(t, controller, fixture)
 	for _, record := range fixture.records {
-		if record.Spec.Result != notification.ResultFailed || record.Spec.Reason != "502" {
-			t.Errorf("attempt %d reads %q/%q, want failed/502",
-				record.Spec.Attempt, record.Spec.Result, record.Spec.Reason)
+		if record.Spec.Result != notification.ResultFailed || record.Spec.Reason != notification.ReasonWebhookHTTPRejected {
+			t.Errorf("attempt %d reads %q/%q, want failed/%s",
+				record.Spec.Attempt, record.Spec.Result, record.Spec.Reason, notification.ReasonWebhookHTTPRejected)
 		}
 	}
 	assertNoCredential(t, fixture.records, logs.String())
 }
 
-// TestDelivery__records_a_transport_failure_as_credential_transport_failed verifies an unreachable destination reads
-// credential_transport_failed (NOTIFY-C-12).
-func TestDelivery__records_a_transport_failure_as_credential_transport_failed(t *testing.T) {
+// TestDelivery__records_a_transport_failure_as_webhook_transport_failed verifies
+// an unreachable destination reads webhook_transport_failed (NOTIFY-C-12,
+// NOTIFY-ADR-001).
+func TestDelivery__records_a_transport_failure_as_webhook_transport_failed(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	fixture := newDeliveryFixture(now, "https://unreachable.example.test/notify")
-	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+	fixture.dialContext = func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("dial tcp: connection refused")
-	})
+	}
 	grants := &grantStub{grant: notification.CredentialGrant{
 		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
 	controller := newDeliveryController(fixture, grants, nil)
 	syncUntilSettled(t, controller, fixture)
 	for _, record := range fixture.records {
-		if record.Spec.Reason != CodeCredentialTransportFailed {
-			t.Errorf("attempt %d reason is %q, want %q", record.Spec.Attempt, record.Spec.Reason, CodeCredentialTransportFailed)
+		if record.Spec.Reason != notification.ReasonWebhookTransportFailed {
+			t.Errorf("attempt %d reason is %q, want %q", record.Spec.Attempt, record.Spec.Reason, notification.ReasonWebhookTransportFailed)
 		}
 	}
 }
@@ -361,10 +488,10 @@ func TestDelivery__refuses_an_expired_grant_before_the_send(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	var hits atomic.Int32
 	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
-	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+	fixture.dialContext = func(context.Context, string, string) (net.Conn, error) {
 		hits.Add(1)
-		return httpResponse(http.StatusNoContent, ""), nil
-	})
+		return nil, errors.New("an expired grant must not dial")
+	}
 	grants := &grantStub{grant: notification.CredentialGrant{
 		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(-time.Second),
 	}}
@@ -380,21 +507,299 @@ func TestDelivery__refuses_an_expired_grant_before_the_send(t *testing.T) {
 	}
 }
 
-// TestDelivery__records_a_redirect_as_the_response_code_and_does_not_follow verifies a redirect is recorded rather than
-// followed (NOTIFY-C-11).
+// TestDelivery__stops_when_the_grant_expires_during_dns verifies a grant that
+// lapses while DNS is resolving aborts before dialing and records
+// credential_attempt_expired (NOTIFY-C-11, NOTIFY-C-12).
+func TestDelivery__stops_when_the_grant_expires_during_dns(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	deadline := now.Add(30 * time.Second)
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	var dials atomic.Int32
+	fixture.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("a grant that expired during DNS must not dial")
+	}
+	fixture.resolver = resolverFunc(func(context.Context, string, string) ([]net.IP, error) {
+		fixture.now = deadline
+		return []net.IP{net.ParseIP("8.8.8.8")}, nil
+	})
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: deadline,
+	}}
+	controller := newDeliveryController(fixture, grants, nil)
+	report, err := controller.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("deliver the trigger: %v", err)
+	}
+	if report.Failed != 1 || report.Delivered != 0 {
+		t.Fatalf("the round reports %+v, want one failed attempt", report)
+	}
+	if len(fixture.records) != 1 || fixture.records[0].Spec.Reason != CodeCredentialAttemptExpired {
+		t.Fatalf("the record reads %+v, want reason %s", fixture.records, CodeCredentialAttemptExpired)
+	}
+	if dials.Load() != 0 {
+		t.Fatalf("a grant that expired during DNS dialed %d times, want 0", dials.Load())
+	}
+}
+
+// handshakeFinishConn watches the client's outgoing TLS records and calls
+// onFinished once the client has written ChangeCipherSpec and its Finished
+// record, so a case can expire the grant after certificate verification and
+// before the authenticated HTTP request is written.
+type handshakeFinishConn struct {
+	net.Conn
+	onFinished func()
+	buffer     []byte
+	sawCCS     bool
+	fired      bool
+}
+
+func (c *handshakeFinishConn) Write(data []byte) (int, error) {
+	n, err := c.Conn.Write(data)
+	if n > 0 && !c.fired {
+		c.buffer = append(c.buffer, data[:n]...)
+		c.inspect()
+	}
+	return n, err
+}
+
+func (c *handshakeFinishConn) inspect() {
+	for !c.fired && len(c.buffer) >= 5 {
+		recordType := c.buffer[0]
+		length := int(binary.BigEndian.Uint16(c.buffer[3:5]))
+		if len(c.buffer) < 5+length {
+			return
+		}
+		c.buffer = c.buffer[5+length:]
+		if recordType == 0x14 {
+			c.sawCCS = true
+			continue
+		}
+		if c.sawCCS && (recordType == 0x16 || recordType == 0x17) {
+			c.fired = true
+			c.onFinished()
+		}
+	}
+}
+
+// TestDelivery__stops_when_the_grant_expires_after_tls_verification verifies a
+// grant that lapses once the client has verified the receiver's certificate
+// and completed the TLS handshake, before the authenticated request is
+// written, reaches the receiver with zero HTTP requests and records
+// credential_attempt_expired (NOTIFY-C-11, NOTIFY-C-12).
+func TestDelivery__stops_when_the_grant_expires_after_tls_verification(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	deadline := now.Add(30 * time.Second)
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	handshakeFinished := false
+	fixture.dialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", server.address)
+		if err != nil {
+			return nil, err
+		}
+		return &handshakeFinishConn{
+			Conn: conn,
+			onFinished: func() {
+				handshakeFinished = true
+				fixture.now = deadline
+			},
+		}, nil
+	}
+	fixture.rootCAs = authority.pool(t)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: deadline,
+	}}
+	controller := newDeliveryController(fixture, grants, nil)
+	report, err := controller.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("deliver the trigger: %v", err)
+	}
+	if report.Failed != 1 || report.Delivered != 0 {
+		t.Fatalf("the round reports %+v, want one failed attempt", report)
+	}
+	if len(fixture.records) != 1 || fixture.records[0].Spec.Reason != CodeCredentialAttemptExpired {
+		t.Fatalf("the record reads %+v, want reason %s", fixture.records, CodeCredentialAttemptExpired)
+	}
+	if !handshakeFinished {
+		t.Fatal("the grant did not expire after the TLS handshake finished")
+	}
+	if server.requests.Load() != 0 {
+		t.Fatalf("a grant that expired after TLS verification reached the receiver with %d requests, want 0",
+			server.requests.Load())
+	}
+}
+
+// TestDelivery__refuses_a_credential_answer_whose_cache_control_merely_contains_no_store
+// verifies a Cache-Control value that only contains those bytes (such as
+// x-no-store) is refused and the delivery has zero outbound requests
+// (KOSD-C-114, NOTIFY-C-5).
+func TestDelivery__refuses_a_credential_answer_whose_cache_control_merely_contains_no_store(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	var credentialRequests atomic.Int32
+	client := scriptedCredentialClient(t, roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		credentialRequests.Add(1)
+		var credentialRequest CredentialUseRequest
+		if err := json.NewDecoder(request.Body).Decode(&credentialRequest); err != nil {
+			t.Errorf("decode the credential request: %v", err)
+		}
+		response := credentialResponse(t, credentialRequest, deliverySecret)
+		response.Header.Set("Cache-Control", "x-no-store")
+		return response, nil
+	}))
+	credentials, err := NewChannelCredentials(client)
+	if err != nil {
+		t.Fatalf("build the credential source: %v", err)
+	}
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	var dials atomic.Int32
+	fixture.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("a refused credential must not dial")
+	}
+	var logs bytes.Buffer
+	controller := newDeliveryController(fixture, credentials, slog.New(slog.NewTextHandler(&logs, nil)))
+	report, err := controller.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("deliver the trigger: %v", err)
+	}
+	if report.Failed != 1 || report.Delivered != 0 {
+		t.Fatalf("the round reports %+v, want one failed attempt", report)
+	}
+	if len(fixture.records) != 1 || fixture.records[0].Spec.Reason != CodeCredentialUseUnavailable {
+		t.Fatalf("the record reads %+v, want reason %s", fixture.records, CodeCredentialUseUnavailable)
+	}
+	if credentialRequests.Load() != 1 {
+		t.Fatalf("the round requested %d credentials, want 1", credentialRequests.Load())
+	}
+	if dials.Load() != 0 {
+		t.Fatalf("a refused credential dialed %d times, want 0", dials.Load())
+	}
+	assertNoCredential(t, fixture.records, logs.String())
+}
+
+// TestDelivery__keeps_peer_status_text_out_of_logs_and_records verifies a
+// receiver-supplied reason phrase never reaches a log line or a record even
+// though the whole SendError is logged (NOTIFY-C-5, NOTIFY-C-11).
+func TestDelivery__keeps_peer_status_text_out_of_logs_and_records(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	const sensitive = "Receiver-Secret-Status-Text"
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("the receiver cannot hijack the response connection")
+			return
+		}
+		conn, buffer, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack the response connection: %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = buffer.WriteString("HTTP/1.1 502 " + sensitive + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		_ = buffer.Flush()
+	}))
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.dialContext = server.dialer(nil)
+	fixture.rootCAs = authority.pool(t)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
+	}}
+	var logs bytes.Buffer
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
+	if _, err := controller.Sync(context.Background()); err != nil {
+		t.Fatalf("deliver the trigger: %v", err)
+	}
+	if len(fixture.records) != 1 ||
+		fixture.records[0].Spec.Reason != notification.ReasonWebhookHTTPRejected {
+		t.Fatalf("the record reads %+v, want reason %s", fixture.records, notification.ReasonWebhookHTTPRejected)
+	}
+	encoded, err := json.Marshal(fixture.records)
+	if err != nil {
+		t.Fatalf("encode the records: %v", err)
+	}
+	if strings.Contains(logs.String(), sensitive) {
+		t.Fatalf("the log carries the peer status text: %s", logs.String())
+	}
+	if strings.Contains(string(encoded), sensitive) {
+		t.Fatalf("the record carries the peer status text: %s", encoded)
+	}
+}
+
+// TestDelivery__keeps_peer_parse_text_out_of_logs_and_records verifies a
+// malformed response whose bytes carry receiver text is recorded as
+// webhook_transport_failed and never reaches a log line or a record
+// (NOTIFY-C-5, NOTIFY-C-12).
+func TestDelivery__keeps_peer_parse_text_out_of_logs_and_records(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	const sensitive = "Receiver-Secret-Parse-Text"
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("the receiver cannot hijack the response connection")
+			return
+		}
+		conn, buffer, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack the response connection: %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = buffer.WriteString("NOTHTTP " + sensitive + "\r\n\r\n")
+		_ = buffer.Flush()
+	}))
+	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
+	fixture.dialContext = server.dialer(nil)
+	fixture.rootCAs = authority.pool(t)
+	grants := &grantStub{grant: notification.CredentialGrant{
+		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
+	}}
+	var logs bytes.Buffer
+	controller := newDeliveryController(fixture, grants, slog.New(slog.NewTextHandler(&logs, nil)))
+	if _, err := controller.Sync(context.Background()); err != nil {
+		t.Fatalf("deliver the trigger: %v", err)
+	}
+	if len(fixture.records) != 1 ||
+		fixture.records[0].Spec.Reason != notification.ReasonWebhookTransportFailed {
+		t.Fatalf("the record reads %+v, want reason %s", fixture.records, notification.ReasonWebhookTransportFailed)
+	}
+	encoded, err := json.Marshal(fixture.records)
+	if err != nil {
+		t.Fatalf("encode the records: %v", err)
+	}
+	if strings.Contains(logs.String(), sensitive) {
+		t.Fatalf("the log carries the peer response text: %s", logs.String())
+	}
+	if strings.Contains(string(encoded), sensitive) {
+		t.Fatalf("the record carries the peer response text: %s", encoded)
+	}
+}
+
+// TestDelivery__records_a_redirect_as_the_response_code_and_does_not_follow
+// verifies a redirect is recorded as webhook_http_rejected rather than followed
+// (NOTIFY-C-11, NOTIFY-ADR-001).
 func TestDelivery__records_a_redirect_as_the_response_code_and_does_not_follow(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	var calls atomic.Int32
 	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
-	fixture.transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		calls.Add(1)
-		if request.URL.String() != fixture.channels["hooks"].Endpoint {
-			t.Errorf("the redirect was followed to %q", request.URL)
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if got := "https://" + request.Host + request.URL.RequestURI(); got != fixture.channels["hooks"].Endpoint {
+			t.Errorf("the redirect was followed to %q", got)
 		}
-		resp := httpResponse(http.StatusTemporaryRedirect, "")
-		resp.Header.Set("Location", "https://elsewhere.example.test/next")
-		return resp, nil
-	})
+		http.Redirect(w, request, "https://elsewhere.example.test/next", http.StatusTemporaryRedirect)
+	}))
+	var dialed []string
+	fixture.dialContext = server.dialer(&dialed)
+	fixture.rootCAs = authority.pool(t)
 	grants := &grantStub{grant: notification.CredentialGrant{
 		Secret: deliverySecret, Destination: fixture.channels["hooks"].Endpoint, ExpiresAt: now.Add(time.Minute),
 	}}
@@ -406,11 +811,12 @@ func TestDelivery__records_a_redirect_as_the_response_code_and_does_not_follow(t
 	if report.Failed != 1 {
 		t.Fatalf("the redirect reads %+v, want one failed attempt", report)
 	}
-	if reason := fixture.records[0].Spec.Reason; reason != "307" {
-		t.Fatalf("the redirect reason is %q, want the response code 307", reason)
+	if reason := fixture.records[0].Spec.Reason; reason != notification.ReasonWebhookHTTPRejected {
+		t.Fatalf("the redirect reason is %q, want %q", reason, notification.ReasonWebhookHTTPRejected)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("the sender followed the redirect to %d requests", calls.Load())
+	if server.requests.Load() != 1 || len(dialed) != 1 {
+		t.Fatalf("the sender issued %d requests and %d dials, want one to the original endpoint",
+			server.requests.Load(), len(dialed))
 	}
 }
 
@@ -434,12 +840,17 @@ func TestDelivery__requests_a_fresh_credential_for_each_attempt(t *testing.T) {
 	now := time.Now().UTC().Add(-time.Minute)
 	var attempts atomic.Int32
 	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
-	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if attempts.Add(1) == 1 {
-			return httpResponse(http.StatusServiceUnavailable, ""), nil
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
-		return httpResponse(http.StatusNoContent, ""), nil
-	})
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	fixture.dialContext = server.dialer(nil)
+	fixture.rootCAs = authority.pool(t)
 
 	credentials, err := NewChannelCredentials(client)
 	if err != nil {
@@ -455,8 +866,10 @@ func TestDelivery__requests_a_fresh_credential_for_each_attempt(t *testing.T) {
 	sort.Slice(fixture.records, func(left, right int) bool {
 		return fixture.records[left].Spec.Attempt < fixture.records[right].Spec.Attempt
 	})
-	if first := fixture.records[0]; first.Spec.Result != notification.ResultFailed || first.Spec.Reason != "503" {
-		t.Errorf("the first attempt reads %q/%q, want failed/503", first.Spec.Result, first.Spec.Reason)
+	if first := fixture.records[0]; first.Spec.Result != notification.ResultFailed ||
+		first.Spec.Reason != notification.ReasonWebhookHTTPRejected {
+		t.Errorf("the first attempt reads %q/%q, want failed/%s",
+			first.Spec.Result, first.Spec.Reason, notification.ReasonWebhookHTTPRejected)
 	}
 	if second := fixture.records[1]; second.Spec.Result != notification.ResultDelivered || second.Spec.Reason != "" {
 		t.Errorf("the second attempt reads %q/%q, want delivered", second.Spec.Result, second.Spec.Reason)
@@ -471,7 +884,7 @@ func TestDelivery__requests_a_fresh_credential_for_each_attempt(t *testing.T) {
 		t.Fatalf("both attempts used the same attempt id %q", requests[0].AttemptID)
 	}
 	for _, request := range requests {
-		if request.ChannelUID != "channel-uid" || request.ConfigVersion != "17" ||
+		if request.ChannelUID != "channel-uid" || request.ConfigVersion != "17.0" ||
 			request.Destination != fixture.channels["hooks"].Endpoint {
 			t.Errorf("the credential request names %+v", request)
 		}
@@ -518,9 +931,6 @@ func syncUntilSettled(t *testing.T, controller *notification.Controller, fixture
 func TestSync__reads_events_from_the_subscribed_namespaces_only(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
-	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return httpResponse(http.StatusNoContent, ""), nil
-	})
 	fixture.subscriptions = append(fixture.subscriptions,
 		notification.SubscriptionState{
 			Name: "team",
@@ -560,9 +970,13 @@ func TestSync__reads_events_from_the_subscribed_namespaces_only(t *testing.T) {
 func TestSync__creates_a_record_when_the_source_names_its_group(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	fixture := newDeliveryFixture(now, "https://hooks.example.test/notify")
-	fixture.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return httpResponse(http.StatusNoContent, ""), nil
-	})
+	authority := newTestAuthority(t)
+	server := startReceiver(t, authority, "hooks.example.test")
+	server.handle(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	fixture.dialContext = server.dialer(nil)
+	fixture.rootCAs = authority.pool(t)
 	fixture.subscriptions[0].Spec.Source = notification.ObjectRef{
 		APIGroup:  notification.SourceGroup + "/v1beta1",
 		Kind:      notification.KindApplication,

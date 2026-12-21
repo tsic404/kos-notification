@@ -35,9 +35,14 @@ func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *t
 	ctx := context.Background()
 
 	channel, err := writers.WriteChannel(ctx, owner, notification.ChannelWrite{
-		Name:       "hooks",
-		Spec:       notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: channelAddress},
-		Credential: channelSecret,
+		Name: "hooks",
+		Spec: notification.ChannelSpec{
+			Type: notification.ChannelTypeWebhook,
+			Configuration: notification.ChannelConfiguration{
+				Endpoint:    channelAddress,
+				BearerToken: notification.SetBearerToken(channelSecret),
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("write the channel: %v", err)
@@ -58,9 +63,14 @@ func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *t
 	for _, role := range []notification.Role{notification.RoleMember, notification.RoleGuest} {
 		written := len(objects.written)
 		_, err := writers.WriteChannel(ctx, notification.Session{Username: "member", Role: role}, notification.ChannelWrite{
-			Name:       "blocked",
-			Spec:       notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: channelAddress},
-			Credential: blockedSecret,
+			Name: "blocked",
+			Spec: notification.ChannelSpec{
+				Type: notification.ChannelTypeWebhook,
+				Configuration: notification.ChannelConfiguration{
+					Endpoint:    channelAddress,
+					BearerToken: notification.SetBearerToken(blockedSecret),
+				},
+			},
 		})
 		rejection := &notification.Rejection{}
 		if !errors.As(err, &rejection) {
@@ -85,9 +95,14 @@ func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *t
 	unavailable := errors.New("object store unavailable")
 	failing := notification.Writers{Objects: failingObjects{err: unavailable}, Credentials: credentials}
 	if _, err := failing.WriteChannel(ctx, owner, notification.ChannelWrite{
-		Name:       "hooks",
-		Spec:       notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: channelAddress},
-		Credential: "whsec-rotation",
+		Name: "hooks",
+		Spec: notification.ChannelSpec{
+			Type: notification.ChannelTypeWebhook,
+			Configuration: notification.ChannelConfiguration{
+				Endpoint:    channelAddress,
+				BearerToken: notification.SetBearerToken("whsec-rotation"),
+			},
+		},
 	}); !errors.Is(err, unavailable) {
 		t.Fatalf("a channel write whose object store failed returned %v", err)
 	}
@@ -95,9 +110,14 @@ func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *t
 		t.Fatalf("a failed channel write dropped the existing credential: configured=%v err=%v", configured, err)
 	}
 	if _, err := failing.WriteChannel(ctx, owner, notification.ChannelWrite{
-		Name:       "audit",
-		Spec:       notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: channelAddress},
-		Credential: "whsec-audit",
+		Name: "audit",
+		Spec: notification.ChannelSpec{
+			Type: notification.ChannelTypeWebhook,
+			Configuration: notification.ChannelConfiguration{
+				Endpoint:    channelAddress,
+				BearerToken: notification.SetBearerToken("whsec-audit"),
+			},
+		},
 	}); !errors.Is(err, unavailable) {
 		t.Fatalf("a first channel write whose object store failed returned %v", err)
 	}
@@ -105,10 +125,16 @@ func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *t
 		t.Fatalf("a failed channel write left a credential registration")
 	}
 
-	// An empty credential revokes the registration: the read stops reporting it.
+	// An explicit null clears the registration: the read stops reporting it.
 	retired, err := writers.WriteChannel(ctx, owner, notification.ChannelWrite{
 		Name: "hooks",
-		Spec: notification.ChannelSpec{Kind: notification.ChannelKindWebhook, Endpoint: channelAddress},
+		Spec: notification.ChannelSpec{
+			Type: notification.ChannelTypeWebhook,
+			Configuration: notification.ChannelConfiguration{
+				Endpoint:    channelAddress,
+				BearerToken: notification.ClearBearerToken(),
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("write the channel without a credential: %v", err)
@@ -160,7 +186,8 @@ func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *t
 	deliverySource := notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"}
 	deliveryPlane := harness.NewControlPlane()
 	deliveryPlane.AddChannel("hooks", notification.ChannelSpec{
-		Kind: notification.ChannelKindWebhook, Endpoint: channelAddress,
+		Type:          notification.ChannelTypeWebhook,
+		Configuration: notification.ChannelConfiguration{Endpoint: channelAddress},
 	}, channelSecret)
 	deliveryPlane.AddSubscription("apps", notification.SubscriptionSpec{
 		Source:   deliverySource,
@@ -168,7 +195,7 @@ func TestCredential__refuses_a_non_owner_write_and_never_reveals_the_secret(t *t
 		Channels: []string{"hooks"},
 	}, deliveryAt)
 	deliveryPlane.AddEvent(notification.Event{
-		Name: "shop.17f0", Source: deliverySource, Reason: "Failed", LastSeen: deliveryAt.Add(time.Minute),
+		Name: "shop.17f0", Source: deliverySource, Reason: "Failed", CreationTimestamp: deliveryAt.Add(time.Minute),
 	})
 	sends := newSender()
 	sends.failChannel("hooks", errors.New("channel answered 500"))

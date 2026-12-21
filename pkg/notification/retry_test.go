@@ -8,7 +8,6 @@ import (
 	"github.com/tsic404/kos-notification/internal/harness"
 	"github.com/tsic404/kos-notification/pkg/notification"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -25,7 +24,7 @@ func TestRetry__bounded_per_attempt_and_isolated_per_channel(t *testing.T) {
 	createdAt := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
 	now := createdAt.Add(10 * time.Minute)
 	source := notification.ObjectRef{Kind: "Application", Namespace: "apps", Name: "shop"}
-	spec := notification.ChannelSpec{Kind: notification.ChannelKindWebhook}
+	spec := notification.ChannelSpec{Type: notification.ChannelTypeWebhook}
 
 	sends := newSender()
 	appsFailures := []error{
@@ -38,15 +37,18 @@ func TestRetry__bounded_per_attempt_and_isolated_per_channel(t *testing.T) {
 		errors.New("audit second attempt answered 502"),
 		errors.New("audit third attempt answered 503"),
 	}
-	sends.failChannelForSubscription("broken", "apps", appsFailures...)
-	sends.failChannelForSubscription("broken", "audit", auditFailures...)
+	eventUID := "event-uid:shop.17f0"
+	appsTrigger := expectedTriggerUID(eventUID, "subscription-uid:apps")
+	auditTrigger := expectedTriggerUID(eventUID, "subscription-uid:audit")
+	sends.failTriggerChannelInOrder(appsTrigger, "broken", appsFailures...)
+	sends.failTriggerChannelInOrder(auditTrigger, "broken", auditFailures...)
 
 	controlPlane := harness.NewControlPlane()
-	spec.Endpoint = "https://hooks.example.test/kos"
+	spec.Configuration.Endpoint = "https://hooks.example.test/kos"
 	controlPlane.AddChannel("hooks", spec, channelSecret)
-	spec.Endpoint = "https://broken.example.test/kos"
+	spec.Configuration.Endpoint = "https://broken.example.test/kos"
 	controlPlane.AddChannel("broken", spec, channelSecret)
-	spec.Endpoint = "https://bare.example.test/kos"
+	spec.Configuration.Endpoint = "https://bare.example.test/kos"
 	controlPlane.AddChannel("bare", spec, "")
 	// One subscription points at two channels, one of which refuses; the other
 	// subscription points at the same refusing channel plus one without a
@@ -59,7 +61,7 @@ func TestRetry__bounded_per_attempt_and_isolated_per_channel(t *testing.T) {
 		Source: source, Reasons: []string{"Failed"}, Channels: []string{"broken", "bare"},
 	}, createdAt)
 	controlPlane.AddEvent(notification.Event{
-		Name: "shop.17f0", Source: source, Reason: "Failed", LastSeen: now.Add(-time.Minute),
+		Name: "shop.17f0", Source: source, Reason: "Failed", CreationTimestamp: now.Add(-time.Minute),
 	})
 
 	controller := controlPlane.ControllerWithSender(now, sends)
@@ -100,10 +102,11 @@ func TestRetry__bounded_per_attempt_and_isolated_per_channel(t *testing.T) {
 	wantAttempts := []int{1, 2, 3}
 	for name, test := range map[string]struct {
 		subscription string
+		trigger      string
 		failures     []error
 	}{
-		"apps":  {subscription: "apps", failures: appsFailures},
-		"audit": {subscription: "audit", failures: auditFailures},
+		"apps":  {subscription: "apps", trigger: appsTrigger, failures: appsFailures},
+		"audit": {subscription: "audit", trigger: auditTrigger, failures: auditFailures},
 	} {
 		records := recordsOf(t, controlPlane, "broken", test.subscription, source)
 		if len(records) != len(wantAttempts) {
@@ -127,7 +130,7 @@ func TestRetry__bounded_per_attempt_and_isolated_per_channel(t *testing.T) {
 		if last := test.failures[len(test.failures)-1].Error(); terminal.Spec.Reason != last {
 			t.Errorf("%s terminal reason is %q, want the last failure %q", name, terminal.Spec.Reason, last)
 		}
-		sent := sends.attemptsForSubscription("broken", test.subscription)
+		sent := sends.attemptsForTriggerChannel(test.trigger, "broken")
 		if len(sent) != len(wantAttempts) {
 			t.Errorf("%s sent %d attempts to the shared channel, want %d", name, len(sent), len(wantAttempts))
 		}
@@ -140,7 +143,7 @@ func TestRetry__bounded_per_attempt_and_isolated_per_channel(t *testing.T) {
 		t.Errorf("the channel without a credential has %d records, want %d", len(bare), len(wantAttempts))
 	}
 	for _, record := range bare {
-		if record.Spec.Result != notification.ResultFailed || !strings.Contains(record.Spec.Reason, "凭据") {
+		if record.Spec.Result != notification.ResultFailed || record.Spec.Reason != notification.ReasonChannelCredentialMissing {
 			t.Errorf("the unauthenticated channel's attempt %d reads %q/%q",
 				record.Spec.Attempt, record.Spec.Result, record.Spec.Reason)
 		}
