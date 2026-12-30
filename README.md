@@ -57,6 +57,43 @@ spec:
 
 完整安装、投递语义与失败排查见 [usage/install.md](usage/install.md) 和 [usage/delivery.md](usage/delivery.md)。
 
+## 发布
+
+CI 在 `check` 作业通过后发布两个制品，均写入 `ghcr.io`：
+
+| 制品 | 地址 | 标签 |
+| --- | --- | --- |
+| 通知控制器镜像 | `ghcr.io/tsic404/kos-notification-controller` | `main`、`sha-<7 位提交>`、`v*` 标签名 |
+| 扩展包（OCI artifact，含归档与摘要） | `ghcr.io/tsic404/kos-notification-package` | `main`、`sha-<7 位提交>`、`v*` 标签名 |
+
+`push` 到 `main`（或只在默认分支上执行的 `workflow_dispatch`）发布该提交的 `sha-<7 位提交>`，再由独立的 `main` 对齐作业把镜像和扩展包的 `main` 推进到默认分支当前 head 已发布的 `sha-<7 位提交>`；因此旧提交的发布即使晚到，也不会把 `main` 改回旧版本。显式推送 `v*` 标签（如 `v0.1.0`）把该提交已发布的控制器镜像原样改挂为同名版本标签，不重新构建；版本标签与对应的 `sha-<7 位提交>` 是同一控制器 digest（`main` 随后前进时以 `main` 为准）。版本标签依赖该提交的 `sha-<7 位提交>` 已由 `main` 发布；`pull_request` 只运行 `check`，不发布。发布作业使用 `GITHUB_TOKEN`（`contents: read`、`packages: write`），不新增 secret。
+
+`publish` 作业读取同一提交控制器镜像的 manifest digest，以 `--controller-image ghcr.io/tsic404/kos-notification-controller@sha256:<digest>` 执行 `make pack`，校验归档 `manifest.json` 的 `contributions.controllers[0].runtime.image` 等于该 digest 固定引用，再把归档与 `kos-notification-1.0.0.tar.gz.digest` 作为 `sha-<7 位提交>`（或版本标签）推送到扩展包仓库；`publish-package-main` 作业在扩展包发布后把 `main` 改挂到默认分支 head 的 `sha-<7 位提交>`。每次发布在日志与 `$GITHUB_STEP_SUMMARY` 输出控制器 manifest digest、完整镜像引用与包摘要。
+
+拉取扩展包与摘要：
+
+```sh
+oras pull ghcr.io/tsic404/kos-notification-package:<tag>
+```
+
+取回 `kos-notification-1.0.0.tar.gz` 与 `kos-notification-1.0.0.tar.gz.digest`。包摘要应与发布日志中的值一致，也与同提交、同工具链本地执行 `make pack CONTROLLER_IMAGE=ghcr.io/tsic404/kos-notification-controller@sha256:<digest>` 打印的 `digest:` 一致。
+
+拉取控制器镜像并核对 digest：
+
+```sh
+docker pull ghcr.io/tsic404/kos-notification-controller:<tag>
+docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/tsic404/kos-notification-controller:<tag>
+```
+
+首次推送后把 GHCR 包设为 public：GHCR 新建的容器包默认私有，即使仓库是 public。本仓第一次成功发布后，维护者需分别把 `kos-notification-controller` 与 `kos-notification-package` 两个包各设为 public 一次（包页面 → **Package settings** → **Danger Zone** → **Change visibility** → **Public**）；GitHub Packages 的 REST API 没有设置可见性的接口。官方步骤见 GitHub 文档 [Configuring visibility of packages for your personal account](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-your-personal-account)。完成前无凭据拉取会失败，完成后后续推送沿用同一可见性。
+
+本地仍可构建镜像并打包：
+
+```sh
+docker build -t kos-notification-controller:local .
+make pack CONTROLLER_IMAGE=ghcr.io/tsic404/kos-notification-controller@sha256:<digest>
+```
+
 ## 边界
 
 - 渠道凭据随渠道配置一起提交；当前控制面对通知 `Channel` 特判，剥离 `spec.credential` 并写入控制面凭据存储。通知页读取只显示是否已设置，通用对象读取返回不含凭据值的对象。凭据不出现在渠道、订阅、投递记录、日志、审计或控件状态中（`KOSD-C-14`）。

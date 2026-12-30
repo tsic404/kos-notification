@@ -10,6 +10,10 @@ COVERAGE_THRESHOLD := 80
 # and does not count toward the unit rate.
 UNIT_PACKAGES := ./pkg/... ./cmd/...
 
+# A release package must pin the controller image by digest; an empty value
+# keeps the local development package without a declared runtime.
+CONTROLLER_IMAGE ?=
+
 check: build vet cover
 
 build:
@@ -34,4 +38,4 @@ acceptance:
 	go test ./tests/... -count=1 -v
 
 pack:
-	go run ./cmd/kos-notification-pack
+	go run ./cmd/kos-notification-pack --controller-image "$(CONTROLLER_IMAGE)"

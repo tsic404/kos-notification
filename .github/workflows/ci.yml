@@ -7,19 +7,27 @@ name: CI
 # cover metric; scope and exclusions are in README). The integration suite needs
 # sockets, TLS or cross-component wiring and runs separately, outside the unit
 # rate. Both run on every pull request and on main.
+#
+# A main push or a v* tag also publishes the controller image and, from the same
+# commit's image digest, the extension package. Publish jobs run only after
+# check passes and never run for pull requests.
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded pull-request runs, but give every pushed commit its own
+  # group: on a branch a shared group keeps only one pending run, so a burst
+  # of A/B/C pushes would silently drop B and it would never publish sha-B.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -42,3 +50,303 @@ jobs:
 
       - name: Package
         run: make pack
+
+  publish-image:
+    name: Publish the controller image to GHCR
+    needs: check
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Publish commit or version image
+        env:
+          IMAGE: ghcr.io/tsic404/kos-notification-controller
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          metadata="$RUNNER_TEMP/image-metadata.json"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            # A version tag reuses the manifest the main push already published
+            # for this commit: rebuilding would stamp a new created time and
+            # yield a different digest, while the release must equal main's.
+            tags=("$GITHUB_REF_NAME")
+            docker buildx imagetools create \
+              --prefer-index=false \
+              -t "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:sha-$short_sha"
+            digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          else
+            tags=("sha-$short_sha")
+            # A commit tag is immutable: a rerun or a second dispatch of the
+            # same commit must reuse the first manifest instead of rebuilding.
+            if inspect_out="$(docker buildx imagetools inspect "$IMAGE:sha-$short_sha" --format '{{json .Manifest.Digest}}' 2>&1)"; then
+              digest="$(printf '%s' "$inspect_out" | tr -d '"\n')"
+              echo "Reusing existing $IMAGE:sha-$short_sha"
+            else
+              case "$inspect_out" in
+                *"not found"*)
+                  docker buildx build \
+                    --push \
+                    --provenance=false \
+                    -t "$IMAGE:sha-$short_sha" \
+                    --metadata-file "$metadata" \
+                    .
+                  digest="$(jq -r '."containerimage.digest" // empty' "$metadata")"
+                  ;;
+                *)
+                  printf '%s\n' "$inspect_out" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+          fi
+          if [ -z "$digest" ]; then
+            echo "::error::publish did not report a manifest digest"
+            exit 1
+          fi
+          echo "Published $IMAGE@$digest"
+          for tag in "${tags[@]}"; do
+            echo "  $IMAGE:$tag"
+          done
+          {
+            echo "### Published $IMAGE"
+            echo ""
+            echo "| tag | manifest digest |"
+            echo "| --- | --- |"
+            for tag in "${tags[@]}"; do
+              printf '| `%s` | `%s` |\n' "$tag" "$digest"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-main:
+    name: Advance main tag
+    needs: publish-image
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # This group has one pending slot and replaces pending jobs in enqueue
+    # order, not by commit age. Each run therefore reconciles main to the
+    # default-branch head at its start instead of trusting its own commit, so
+    # whichever run survives converges main to the head and can never regress.
+    concurrency:
+      group: publish-main-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Move main to the default branch head
+        env:
+          IMAGE: ghcr.io/tsic404/kos-notification-controller
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          tip_short="${tip_sha:0:7}"
+          if ! inspect_out="$(docker buildx imagetools inspect "$IMAGE:sha-$tip_short" --format '{{json .Manifest.Digest}}' 2>&1)"; then
+            case "$inspect_out" in
+              *"not found"*)
+                echo "main left unchanged: default branch head $tip_short has no published sha-$tip_short yet"
+                {
+                  echo "### main tag left unchanged for $IMAGE"
+                  echo ""
+                  echo "Default branch head \`$tip_short\` has no published \`sha-$tip_short\` image yet."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              *)
+                printf '%s\n' "$inspect_out" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          tip_digest="$(printf '%s' "$inspect_out" | tr -d '"\n')"
+          docker buildx imagetools create --prefer-index=false -t "$IMAGE:main" "$IMAGE:sha-$tip_short"
+          digest="$(docker buildx imagetools inspect "$IMAGE:main" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [ -z "$digest" ] || [ "$digest" != "$tip_digest" ]; then
+            echo "::error::main digest '$digest' does not match sha-$tip_short digest '$tip_digest'"
+            exit 1
+          fi
+          echo "Published $IMAGE@$digest"
+          echo "  $IMAGE:main (from $IMAGE:sha-$tip_short, default branch head $tip_short)"
+          {
+            echo "### Published $IMAGE"
+            echo ""
+            echo "| tag | manifest digest |"
+            echo "| --- | --- |"
+            printf '| `main` | `%s` |\n' "$digest"
+            printf '\nSource: `sha-%s` (default branch head %s).\n' "$tip_short" "$tip_short"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish the extension package
+    needs: publish-image
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build the release package with the controller image digest
+        env:
+          CONTROLLER_IMAGE: ghcr.io/tsic404/kos-notification-controller
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          digest="$(docker buildx imagetools inspect "$CONTROLLER_IMAGE:sha-$short_sha" --format '{{json .Manifest.Digest}}' | tr -d '"\n')"
+          if [ -z "$digest" ]; then
+            echo "::error::could not read the controller manifest digest for sha-$short_sha"
+            exit 1
+          fi
+          ref="$CONTROLLER_IMAGE@$digest"
+          pack_out="$(make pack CONTROLLER_IMAGE="$ref")"
+          printf '%s\n' "$pack_out"
+          shopt -s nullglob
+          archives=(dist/kos-notification-*.tar.gz)
+          shopt -u nullglob
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one package archive in dist, found ${#archives[@]}"
+            exit 1
+          fi
+          archive="${archives[0]}"
+          # The package is the release artifact: check that the digest reached
+          # manifest.json instead of trusting the make invocation.
+          declared="$(tar -xzOf "$archive" manifest.json | jq -r '.contributions.controllers[0].runtime.image // empty')"
+          if [ "$declared" != "$ref" ]; then
+            echo "::error::package declares controller image '$declared', expected '$ref'"
+            exit 1
+          fi
+          package_digest="$(tar -xzOf "$archive" digest | tr -d '\r\n')"
+          if [ -z "$package_digest" ] || ! printf '%s\n' "$pack_out" | grep -qx "digest: $package_digest"; then
+            echo "::error::pack output and archive digest '$package_digest' disagree"
+            exit 1
+          fi
+          printf '%s\n' "$package_digest" > "$archive.digest"
+          echo "Controller image: $ref"
+          echo "Package digest: $package_digest"
+          {
+            echo "### Release package"
+            echo ""
+            echo "| item | value |"
+            echo "| --- | --- |"
+            printf '| controller image | `%s` |\n' "$ref"
+            printf '| package digest | `%s` |\n' "$package_digest"
+            printf '| artifact | `%s` |\n' "$(basename "$archive")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: oras-project/setup-oras@v2
+
+      - name: Publish the package and its digest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/tsic404/kos-notification-package"
+          case "$GITHUB_REF" in
+            # main is advanced by publish-package-main so a late run for an
+            # older commit cannot move it back.
+            refs/heads/main) tags=("sha-${GITHUB_SHA::7}") ;;
+            refs/tags/v*) tags=("$GITHUB_REF_NAME") ;;
+            *) echo "not a publish ref: $GITHUB_REF"; exit 0 ;;
+          esac
+          printf '%s' "$GHCR_TOKEN" | oras login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          cd dist
+          # Everything `make pack` wrote travels together: the archive and its
+          # digest sidecar read as one version, and `oras pull` returns both.
+          layers=()
+          for file in *; do
+            [ -f "$file" ] || continue
+            case "$file" in
+              *.digest) layers+=("$file:text/plain") ;;
+              *) layers+=("$file:application/octet-stream") ;;
+            esac
+          done
+          if [ "${#layers[@]}" -lt 2 ]; then
+            echo "expected the archive and its digest in dist, found: ${layers[*]:-}" >&2
+            exit 1
+          fi
+          for tag in "${tags[@]}"; do
+            oras push "${image}:${tag}" "${layers[@]}"
+          done
+
+  publish-package-main:
+    name: Advance package main tag
+    needs: publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Same reconciliation as publish-main: a late publish for an older commit
+    # must advance main to the default branch head, never back to itself.
+    concurrency:
+      group: publish-package-main-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: oras-project/setup-oras@v2
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | oras login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+
+      - name: Move package main to the default branch head
+        env:
+          IMAGE: ghcr.io/tsic404/kos-notification-package
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          tip_short="${tip_sha:0:7}"
+          if ! resolve_out="$(oras resolve "$IMAGE:sha-$tip_short" 2>&1)"; then
+            case "$resolve_out" in
+              *"not found"*)
+                echo "main left unchanged: default branch head $tip_short has no published sha-$tip_short yet"
+                {
+                  echo "### main tag left unchanged for $IMAGE"
+                  echo ""
+                  echo "Default branch head \`$tip_short\` has no published \`sha-$tip_short\` package yet."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              *)
+                printf '%s\n' "$resolve_out" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          tip_digest="$(printf '%s' "$resolve_out" | tr -d '\r\n')"
+          oras tag "$IMAGE:sha-$tip_short" main
+          digest="$(oras resolve "$IMAGE:main" | tr -d '\r\n')"
+          if [ -z "$digest" ] || [ "$digest" != "$tip_digest" ]; then
+            echo "::error::main digest '$digest' does not match sha-$tip_short digest '$tip_digest'"
+            exit 1
+          fi
+          echo "Published $IMAGE@$digest"
+          echo "  $IMAGE:main (from $IMAGE:sha-$tip_short, default branch head $tip_short)"
+          {
+            echo "### Published $IMAGE"
+            echo ""
+            echo "| tag | manifest digest |"
+            echo "| --- | --- |"
+            printf '| \`main\` | \`%s\` |\n' "$digest"
+            printf '\nSource: \`sha-%s\` (default branch head %s).\n' "$tip_short" "$tip_short"
+          } >> "$GITHUB_STEP_SUMMARY"
