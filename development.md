@@ -10,11 +10,11 @@ make vet         # go vet ./...
 make test        # pkg/ 与 cmd/ 的单元测试（-v 逐例输出）
 make cover       # 同一批单测 + 语句覆盖率门禁（≥80%）
 make acceptance  # tests/ 下的集成用例
-make pack        # 打出扩展包（不带控制器镜像；发布包用 kos-notification-pack 的 --controller-image）
+make pack        # 打出扩展包（默认不带控制器镜像；发布包用 CONTROLLER_IMAGE=... 或 --controller-image）
 make check       # build + vet + cover
 ```
 
-CI 在 `pull_request` 与 `main` 上依次执行 `make check`、`make acceptance`、`make pack`。
+CI 在 `pull_request` 与 `main` 上依次执行 `make check`、`make acceptance`、`make pack`；`main` 推送与 `v*` 标签还会由发布作业构建并推送控制器镜像，再用该提交镜像的 digest 执行 `make pack` 并发布扩展包。
 
 ## 单测与集成
 
@@ -26,6 +26,7 @@ CI 在 `pull_request` 与 `main` 上依次执行 `make check`、`make acceptance
 
 | 路径 | 内容 |
 |---|---|
+| `Dockerfile` | 通知控制器镜像（发布作业构建并推送） |
 | `pkg/notification/` | 声明、对象与页面投影、投递控制器、凭据与记录 |
 | `pkg/backend/` | 独立控制器的 mTLS 端点、原生读取与记录写入 |
 | `cmd/kos-notification-pack/` | 打包入口 |
